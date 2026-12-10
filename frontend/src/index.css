@@ -1,0 +1,378 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --pv-bg-900: #070a14;
+    --pv-bg-800: #0a0f1c;
+    --pv-bg-700: #0d1117;
+    --pv-surface-1: rgba(15, 23, 42, 0.6);
+    --pv-surface-2: rgba(30, 41, 59, 0.7);
+    --pv-border: rgba(148, 163, 184, 0.2);
+    --pv-text: #f8fafc;
+    --pv-muted: rgba(148, 163, 184, 0.85);
+    --pv-primary: #4f8cff;
+    --pv-primary-2: #8b5cf6;
+    --pv-accent: #f59e0b;
+    --pv-success: #22c55e;
+    --pv-danger: #ef4444;
+    --primary-gradient: linear-gradient(135deg, #3b82f6 0%, #6366f1 45%, #8b5cf6 100%);
+    --primary-gradient-hover: linear-gradient(135deg, #2563eb 0%, #4f46e5 45%, #7c3aed 100%);
+    --accent-gradient: linear-gradient(135deg, #f59e0b 0%, #f97316 100%);
+  }
+
+  html,
+  body {
+    height: 100%;
+    font-family: 'Inter', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    color-scheme: dark;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5 {
+    font-family: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+    letter-spacing: -0.02em;
+  }
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  min-width: 100%;
+  min-height: 100vh;
+  overflow-x: hidden;
+  background:
+    radial-gradient(1200px circle at 80% -10%, rgba(59, 130, 246, 0.25), transparent 55%),
+    radial-gradient(900px circle at 20% 120%, rgba(139, 92, 246, 0.18), transparent 55%),
+    linear-gradient(135deg, var(--pv-bg-900) 0%, var(--pv-bg-800) 50%, var(--pv-bg-700) 100%);
+  color: var(--pv-text);
+}
+
+#root {
+  width: 100%;
+  min-height: 100vh;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+select option {
+  background-color: #0f172a;
+  color: #f8fafc;
+}
+
+.light-theme select option {
+  background-color: #ffffff;
+  color: #1e293b;
+}
+
+/* Gradient text utility */
+.gradient-text {
+  background: linear-gradient(135deg, #60a5fa 0%, #818cf8 45%, #f59e0b 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+/* Glassmorphism effect */
+.glass {
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+/* Light theme overrides */
+html:has(body.light-theme) {
+  color-scheme: light;
+}
+
+body.light-theme {
+  background:
+    radial-gradient(1200px circle at 80% -10%, rgba(99, 102, 241, 0.12), transparent 55%),
+    radial-gradient(900px circle at 20% 120%, rgba(56, 189, 248, 0.12), transparent 55%),
+    linear-gradient(135deg, #f0f4ff 0%, #f5f3ff 50%, #fdf4ff 100%) !important;
+  color: #1e293b;
+}
+
+.light-theme .glass {
+  background: rgba(255, 255, 255, 0.75);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  box-shadow: 0 4px 24px rgba(99, 102, 241, 0.06);
+}
+
+.glass-dark {
+  background: rgba(0, 0, 0, 0.4);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+@layer components {
+  .app-shell {
+    background:
+      radial-gradient(1200px circle at 80% -10%, rgba(59, 130, 246, 0.25), transparent 55%),
+      radial-gradient(900px circle at 20% 120%, rgba(139, 92, 246, 0.18), transparent 55%),
+      linear-gradient(135deg, var(--pv-bg-900) 0%, var(--pv-bg-800) 50%, var(--pv-bg-700) 100%);
+    color: var(--pv-text);
+  }
+
+  .app-shell-light {
+    background:
+      radial-gradient(1200px circle at 80% -10%, rgba(99, 102, 241, 0.12), transparent 55%),
+      radial-gradient(900px circle at 20% 120%, rgba(56, 189, 248, 0.12), transparent 55%),
+      linear-gradient(135deg, #f0f4ff 0%, #f5f3ff 50%, #fdf4ff 100%);
+    color: #0f172a;
+  }
+
+  .app-header {
+    background: rgba(7, 10, 20, 0.78);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  }
+
+  .app-card {
+    background: var(--pv-surface-1);
+    border: 1px solid var(--pv-border);
+    border-radius: 1rem;
+    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.25);
+  }
+
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    background: var(--primary-gradient);
+    color: #ffffff;
+    border-radius: 0.75rem;
+    padding: 0.75rem 1.25rem;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    box-shadow: 0 18px 35px rgba(37, 99, 235, 0.25);
+  }
+
+  .btn-primary:hover {
+    background: var(--primary-gradient-hover);
+    box-shadow: 0 22px 40px rgba(59, 130, 246, 0.3);
+  }
+
+  .btn-outline {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    color: rgba(248, 250, 252, 0.9);
+    border-radius: 0.75rem;
+    padding: 0.75rem 1.25rem;
+    background: transparent;
+  }
+
+  .btn-outline:hover {
+    border-color: rgba(99, 102, 241, 0.65);
+    color: #ffffff;
+    background: rgba(99, 102, 241, 0.08);
+  }
+
+  .badge-soft {
+    border-radius: 9999px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(15, 23, 42, 0.5);
+    color: rgba(226, 232, 240, 0.9);
+  }
+}
+
+/* Floating animation */
+@keyframes float {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-10px);
+  }
+}
+
+.float {
+  animation: float 6s ease-in-out infinite;
+}
+
+/* Pulse glow */
+@keyframes pulse-glow {
+  0%, 100% {
+    box-shadow: 0 0 20px rgba(96, 165, 250, 0.3);
+  }
+  50% {
+    box-shadow: 0 0 40px rgba(96, 165, 250, 0.6);
+  }
+}
+
+.pulse-glow {
+  animation: pulse-glow 3s ease-in-out infinite;
+}
+
+/* Card hover effects */
+.card-hover {
+  transition: all 0.3s ease;
+}
+
+.card-hover:hover {
+  transform: translateY(-5px);
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+}
+
+/* Button transitions */
+button, a {
+  transition: all 0.2s ease;
+}
+
+/* Form inputs */
+input, select, textarea {
+  transition: all 0.3s ease;
+}
+
+input:focus, select:focus, textarea:focus {
+  outline: none;
+}
+
+/* ================================================================
+   LIGHT THEME — comprehensive overrides for dark-mode Tailwind classes
+   ================================================================ */
+
+/* --- Text: white-opacity series --- */
+.light-theme .text-white { color: rgb(15 23 42) !important; }
+.light-theme .text-white\/90 { color: rgb(15 23 42) !important; }
+.light-theme .text-white\/80 { color: rgb(30 41 59) !important; }
+.light-theme .text-white\/70 { color: rgb(51 65 85) !important; }
+.light-theme .text-white\/60 { color: rgb(71 85 105) !important; }
+.light-theme .text-white\/50 { color: rgb(100 116 139) !important; }
+.light-theme .text-white\/45 { color: rgb(112 128 150) !important; }
+.light-theme .text-white\/40 { color: rgb(148 163 184) !important; }
+.light-theme .text-white\/30 { color: rgb(148 163 184) !important; }
+.light-theme .text-white\/20 { color: rgb(203 213 225) !important; }
+
+/* --- Placeholder text --- */
+.light-theme .placeholder-white\/30::placeholder { color: rgb(148 163 184) !important; }
+.light-theme .placeholder-white\/40::placeholder { color: rgb(148 163 184) !important; }
+.light-theme .placeholder-white\/50::placeholder { color: rgb(100 116 139) !important; }
+
+/* --- Borders: white-opacity series --- */
+.light-theme .border-white\/5  { border-color: rgba(148, 163, 184, 0.15) !important; }
+.light-theme .border-white\/10 { border-color: rgba(148, 163, 184, 0.30) !important; }
+.light-theme .border-white\/20 { border-color: rgba(148, 163, 184, 0.40) !important; }
+.light-theme .border-white\/30 { border-color: rgba(148, 163, 184, 0.50) !important; }
+
+/* --- Borders: zinc/slate dark --- */
+.light-theme .border-zinc-700,
+.light-theme .border-zinc-800,
+.light-theme .border-zinc-900 { border-color: rgb(226 232 240) !important; }
+.light-theme .border-slate-700,
+.light-theme .border-slate-800 { border-color: rgb(226 232 240) !important; }
+.light-theme .border-zinc-800\/50 { border-color: rgba(148, 163, 184, 0.25) !important; }
+
+/* --- Backgrounds: white-opacity series --- */
+.light-theme .bg-white\/5  { background-color: rgba(241, 245, 249, 0.50) !important; }
+.light-theme .bg-white\/10 { background-color: rgba(241, 245, 249, 0.80) !important; }
+.light-theme .bg-white\/20 { background-color: rgba(255, 255, 255, 0.90) !important; }
+.light-theme .bg-white\/30 { background-color: rgba(255, 255, 255, 0.95) !important; }
+
+/* --- Backgrounds: black-opacity (used as subtle section tints, NOT overlays) --- */
+.light-theme .bg-black\/10 { background-color: rgba(241, 245, 249, 0.60) !important; }
+.light-theme .bg-black\/20 { background-color: rgba(226, 232, 240, 0.60) !important; }
+.light-theme .bg-black\/30 { background-color: rgba(203, 213, 225, 0.50) !important; }
+
+/* --- Backgrounds: zinc dark solids --- */
+.light-theme .bg-zinc-900,
+.light-theme .bg-zinc-950  { background-color: rgb(248 250 252) !important; }
+.light-theme .bg-zinc-800  { background-color: rgb(241 245 249) !important; }
+.light-theme .bg-zinc-700  { background-color: rgb(226 232 240) !important; }
+
+/* --- Backgrounds: slate dark solids --- */
+.light-theme .bg-slate-900,
+.light-theme .bg-slate-950  { background-color: rgb(248 250 252) !important; }
+.light-theme .bg-slate-800  { background-color: rgb(241 245 249) !important; }
+.light-theme .bg-slate-950\/95,
+.light-theme .bg-slate-950\/70 { background-color: rgba(248, 250, 252, 0.95) !important; }
+
+/* --- Text on zinc/slate dark backgrounds --- */
+.light-theme .text-zinc-100,
+.light-theme .text-zinc-200,
+.light-theme .text-zinc-300 { color: rgb(30 41 59) !important; }
+.light-theme .text-zinc-400 { color: rgb(71 85 105) !important; }
+.light-theme .text-zinc-500 { color: rgb(100 116 139) !important; }
+
+/* --- bg-zinc/slate with opacity variants --- */
+.light-theme .bg-zinc-950\/60,
+.light-theme .bg-zinc-950\/70,
+.light-theme .bg-zinc-950\/95 { background-color: rgba(248, 250, 252, 0.95) !important; }
+.light-theme .bg-zinc-900\/60,
+.light-theme .bg-zinc-900\/70 { background-color: rgba(241, 245, 249, 0.85) !important; }
+.light-theme .bg-zinc-800\/50 { background-color: rgba(226, 232, 240, 0.70) !important; }
+.light-theme .bg-slate-950\/95,
+.light-theme .bg-slate-950\/70 { background-color: rgba(248, 250, 252, 0.95) !important; }
+
+/* --- Scrollbar in light mode --- */
+.light-theme ::-webkit-scrollbar-track { background: rgba(0, 0, 0, 0.05); }
+.light-theme ::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); }
+.light-theme ::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.25); }
+
+/* Animated gradient background */
+@keyframes gradient {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.animate-gradient {
+  background-size: 200% 200%;
+  animation: gradient 8s ease infinite;
+}
+
+/* Player profile edit modal split layout (container-query based)
+   Prevents overlap when the modal is rendered inside a narrower container
+   (e.g., with a persistent sidebar or browser zoom changes). */
+.profile-form-split {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.5rem;
+  align-items: start;
+  container-type: inline-size;
+}
+
+@container (min-width: 1100px) {
+  .profile-form-split {
+    grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.7fr);
+  }
+}

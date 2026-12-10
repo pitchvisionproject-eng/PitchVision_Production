@@ -1,0 +1,88 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+tests/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+logs/
+*.log
+
+# Environment
+.env
+.env.local
+.env.production
+
+# Documentation
+docs/
+README.md
+
+# Git
+.git/
+.gitignore
+
+# Temporary files
+temp/
+tmp/
+*.tmp
+
+# ---- Large binary assets — NEVER bake into the image ----
+# Local storage directories (videos live in GCS on Cloud Run)
+storage/
+
+# Raw video files
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.flv
+*.wmv
+
+# ML model weights and binaries
+*.pt
+*.pth
+*.onnx
+*.bin
+*.pkl
+models/
+weights/
+checkpoints/
+
+# Raw datasets and annotation files
+data/
+datasets/
+*.csv
+
+# Deployment config (not needed inside the container)
+render.yaml
+Procfile
+cloudrun.yaml
+cors.json
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
