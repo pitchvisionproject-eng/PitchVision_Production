@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Pin FFMPEG_BUILD to a specific release asset to guarantee reproducible builds.
 # To upgrade: change the ARG and verify the new asset name on GitHub releases.
 # ---------------------------------------------------------------------------
-ARG FFMPEG_BUILD=n7.1-latest-linux64-gpl-7.1
+ARG FFMPEG_BUILD=master-latest-linux64-gpl
 RUN curl -fsSL \
       "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-${FFMPEG_BUILD}.tar.xz" \
       -o /tmp/ffmpeg.tar.xz && \
