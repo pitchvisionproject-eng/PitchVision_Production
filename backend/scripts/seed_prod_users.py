@@ -87,8 +87,8 @@ def seed_prod_users():
             db.execute(
                 text("""
                     INSERT INTO users 
-                    (id, role, name, email, password_hash, is_active, is_verified, created_at)
-                    VALUES (:id, :role, :name, :email, :password_hash, :is_active, :is_verified, :created_at)
+                    (id, role, name, email, password_hash, subscription_plan, is_active, is_verified, created_at)
+                    VALUES (:id, :role, :name, :email, :password_hash, :subscription_plan, :is_active, :is_verified, :created_at)
                 """),
                 {
                     "id": user_id,
@@ -96,6 +96,7 @@ def seed_prod_users():
                     "name": user_data["name"],
                     "email": user_data["email"],
                     "password_hash": password_hash,
+                    "subscription_plan": "FREE",
                     "is_active": True,
                     "is_verified": True,  # Pre-verified for immediate login
                     "created_at": datetime.utcnow(),

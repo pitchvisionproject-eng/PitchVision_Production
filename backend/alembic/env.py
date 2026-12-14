@@ -21,7 +21,7 @@ from database.models import user, video, submission, subscription, batting, bowl
 config = context.config
 
 # Set the database URL from our config
-config.set_main_option('sqlalchemy.url', DATABASE_URL)
+config.set_main_option('sqlalchemy.url', DATABASE_URL.replace('%', '%%'))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
