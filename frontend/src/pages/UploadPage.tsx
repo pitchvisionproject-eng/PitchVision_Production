@@ -3,8 +3,10 @@ import { CloudUpload, Trash2, XCircle } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import HeavyVideoUploader from '../components/features/HeavyVideoUploader';
+import OcrTimingFields from '../components/features/OcrTimingFields';
 import { jobsApi, videosApi } from '../lib/api';
 import { useAuthStore } from '../store/authStore';
+import { validateOcrTimingOptions } from '../utils/time';
 
 type ToastLevel = 'info' | 'success' | 'error';
 
@@ -177,33 +179,21 @@ export default function UploadPage() {
       return;
     }
 
-    const startSeconds = timelineStart.trim() ? Number(timelineStart) : undefined;
-    const endSeconds = timelineEnd.trim() ? Number(timelineEnd) : undefined;
-
-    if (startSeconds !== undefined && (!Number.isFinite(startSeconds) || startSeconds < 0)) {
-      setYoutubeMessage('Start time must be a valid number of seconds (0 or more).');
-      return;
-    }
-    if (endSeconds !== undefined && (!Number.isFinite(endSeconds) || endSeconds <= 0)) {
-      setYoutubeMessage('End time must be a valid number of seconds greater than 0.');
-      return;
-    }
-    if (startSeconds !== undefined && endSeconds !== undefined && endSeconds <= startSeconds) {
-      setYoutubeMessage('End time must be after start time.');
+    const validated = validateOcrTimingOptions({
+      timelineStart,
+      timelineEnd,
+      paddingBefore,
+      paddingAfter,
+    });
+    if (validated.error) {
+      setYoutubeMessage(validated.error);
       return;
     }
 
-    const paddingBeforeSeconds = paddingBefore.trim() ? Number(paddingBefore) : undefined;
-    const paddingAfterSeconds = paddingAfter.trim() ? Number(paddingAfter) : undefined;
-
-    if (paddingBeforeSeconds !== undefined && (!Number.isFinite(paddingBeforeSeconds) || paddingBeforeSeconds < 0)) {
-      setYoutubeMessage('Padding before must be a valid number of seconds (0 or more).');
-      return;
-    }
-    if (paddingAfterSeconds !== undefined && (!Number.isFinite(paddingAfterSeconds) || paddingAfterSeconds < 0)) {
-      setYoutubeMessage('Padding after must be a valid number of seconds (0 or more).');
-      return;
-    }
+    const startSeconds = validated.startTime;
+    const endSeconds = validated.endTime;
+    const paddingBeforeSeconds = validated.paddingBefore;
+    const paddingAfterSeconds = validated.paddingAfter;
 
     try {
       setYoutubeBusy(true);
@@ -314,59 +304,17 @@ export default function UploadPage() {
             disabled={youtubeBusy}
           />
 
-          <div>
-            <p className="text-xs font-medium text-slate-400">Custom timeline (optional)</p>
-            <p className="text-xs text-slate-500">
-              Only scan this portion of the match for highlights. Leave blank to scan the full video.
-            </p>
-            <div className="mt-2 grid grid-cols-2 gap-3">
-              <input
-                type="number"
-                min={0}
-                value={timelineStart}
-                onChange={(e) => setTimelineStart(e.target.value)}
-                placeholder="Start (seconds)"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                disabled={youtubeBusy}
-              />
-              <input
-                type="number"
-                min={0}
-                value={timelineEnd}
-                onChange={(e) => setTimelineEnd(e.target.value)}
-                placeholder="End (seconds)"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                disabled={youtubeBusy}
-              />
-            </div>
-          </div>
-
-          <div>
-            <p className="text-xs font-medium text-slate-400">Clip padding (optional)</p>
-            <p className="text-xs text-slate-500">
-              Extra seconds kept before/after each detected event. Defaults to 12s before, 8s after.
-            </p>
-            <div className="mt-2 grid grid-cols-2 gap-3">
-              <input
-                type="number"
-                min={0}
-                value={paddingBefore}
-                onChange={(e) => setPaddingBefore(e.target.value)}
-                placeholder="Before (seconds, default 12)"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                disabled={youtubeBusy}
-              />
-              <input
-                type="number"
-                min={0}
-                value={paddingAfter}
-                onChange={(e) => setPaddingAfter(e.target.value)}
-                placeholder="After (seconds, default 8)"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                disabled={youtubeBusy}
-              />
-            </div>
-          </div>
+          <OcrTimingFields
+            timelineStart={timelineStart}
+            timelineEnd={timelineEnd}
+            paddingBefore={paddingBefore}
+            paddingAfter={paddingAfter}
+            onTimelineStartChange={setTimelineStart}
+            onTimelineEndChange={setTimelineEnd}
+            onPaddingBeforeChange={setPaddingBefore}
+            onPaddingAfterChange={setPaddingAfter}
+            disabled={youtubeBusy}
+          />
 
           <button
             type="submit"
@@ -493,7 +441,13 @@ export default function UploadPage() {
         )}
       </motion.div>
 
-      <HeavyVideoUploader analysisType="FULL_MATCH" />
+      <HeavyVideoUploader
+        analysisType="FULL_MATCH"
+        onUploadComplete={() => {
+          void fetchActiveJobs();
+          void refreshQuota();
+        }}
+      />
 
       {toasts.length > 0 && (
         <div className="fixed right-4 top-4 z-50 space-y-2">

@@ -31,6 +31,60 @@ GCS_BUCKET_NAME = os.getenv("GCS_BUCKET_NAME", "")
 _USE_TMP = os.getenv("CLOUD_RUN", "").lower() in ("1", "true", "yes")
 LOCAL_UPLOAD_ROOT = Path(tempfile.gettempdir()) / "uploads" if _USE_TMP else Path("storage/uploads")
 LOCAL_HIGHLIGHT_ROOT = Path("storage/highlight")
+DEFAULT_PADDING_BEFORE: float = 10.0
+DEFAULT_PADDING_AFTER: float = 5.0
+
+
+def normalize_ocr_job_config(raw: Optional[Dict], duration_seconds: Optional[float] = None) -> Dict:
+    """Validate and normalize OCR timeline trim and clip padding configuration."""
+    cfg: Dict = dict(raw or {})
+
+    start_raw = cfg.get("start_time")
+    end_raw = cfg.get("end_time")
+    before_raw = cfg.get("padding_before")
+    after_raw = cfg.get("padding_after")
+
+    start_val: Optional[float] = None
+    if start_raw is not None:
+        start_val = float(start_raw)
+        if start_val < 0:
+            raise ValueError("start_time must be >= 0")
+        cfg["start_time"] = start_val
+
+    end_val: Optional[float] = None
+    if end_raw is not None:
+        end_val = float(end_raw)
+        if end_val <= 0:
+            raise ValueError("end_time must be > 0")
+        cfg["end_time"] = end_val
+
+    if start_val is not None and end_val is not None and end_val <= start_val:
+        raise ValueError("end_time must be greater than start_time")
+
+    if duration_seconds is not None and duration_seconds > 0:
+        if start_val is not None and start_val >= duration_seconds:
+            raise ValueError(f"start_time ({start_val}s) exceeds video duration ({duration_seconds}s)")
+        if end_val is not None and end_val > duration_seconds:
+            end_val = float(duration_seconds)
+            cfg["end_time"] = end_val
+
+    if before_raw is not None:
+        before_val = float(before_raw)
+        if before_val < 0 or before_val > 120:
+            raise ValueError("padding_before must be between 0 and 120 seconds")
+        cfg["padding_before"] = before_val
+    else:
+        cfg["padding_before"] = DEFAULT_PADDING_BEFORE
+
+    if after_raw is not None:
+        after_val = float(after_raw)
+        if after_val < 0 or after_val > 120:
+            raise ValueError("padding_after must be between 0 and 120 seconds")
+        cfg["padding_after"] = after_val
+    else:
+        cfg["padding_after"] = DEFAULT_PADDING_AFTER
+
+    return cfg
 
 _job_lock = threading.Lock()
 _cancel_events: Dict[str, threading.Event] = {}
@@ -312,6 +366,8 @@ def run_ocr_processing(video_id: str, config: Optional[Dict] = None) -> None:
     try:
         from scripts.ocr_engine import (
             JobCancelledError,
+            PADDING_BEFORE,
+            PADDING_AFTER,
             ScoreboardConfig,
             process_video,
             process_video_streaming,
@@ -459,15 +515,45 @@ def run_ocr_processing(video_id: str, config: Optional[Dict] = None) -> None:
         
         # Extract clips using HTTP range requests from the same source and keep
         # temporary clips only inside a transient work directory.
-        clip_before = config.get('padding_before', 12) if config else 12
-        clip_after = config.get('padding_after', 8) if config else 8
+        clip_before = float(config['padding_before']) if (config and config.get('padding_before') is not None) else PADDING_BEFORE
+        clip_after = float(config['padding_after']) if (config and config.get('padding_after') is not None) else PADDING_AFTER
+        trim_min = float(config['start_time']) if (config and config.get('start_time') is not None) else 0.0
+        trim_max = float(config['end_time']) if (config and config.get('end_time') is not None) else None
         use_parallel_clips = config.get('parallel_clips', True) if config else True
 
-        logger.info(f"Extracting clips with padding: before={clip_before}s, after={clip_after}s")
+        logger.info(
+            f"Extracting clips with padding: before={clip_before}s, after={clip_after}s"
+            + (f", trim=[{trim_min}s, {trim_max}s]" if (trim_min > 0 or trim_max is not None) else "")
+        )
 
         # Batting highlights = FOUR/SIX events, bowling highlights = WICKET events - generated as separate reels alongside the existing combined supercut.
         boundary_events = [e for e in events if e['type'] in ('FOUR', 'SIX')]
         wicket_events = [e for e in events if e['type'] == 'WICKET']
+
+        def _run_clip_extraction(event_subset: List[Dict], target_dir: Path) -> List[str]:
+            if use_parallel_clips and len(event_subset) > 5:
+                return extract_clips_parallel(
+                    video_path=video_source,
+                    events=event_subset,
+                    output_dir=str(target_dir),
+                    before=clip_before,
+                    after=clip_after,
+                    max_workers=4,
+                    cancel_event=cancel_event,
+                    executor_callback=register_exec,
+                    min_time=trim_min,
+                    max_time=trim_max,
+                )
+            return extract_clips(
+                video_path=video_source,
+                events=event_subset,
+                output_dir=str(target_dir),
+                before=clip_before,
+                after=clip_after,
+                cancel_event=cancel_event,
+                min_time=trim_min,
+                max_time=trim_max,
+            )
 
         def _extract_reel(event_subset: List[Dict], output_root: Path, kind: str) -> Optional[str]:
             """Extract clips for a filtered subset of events and stitch them into a separately stored reel."""
@@ -478,27 +564,7 @@ def run_ocr_processing(video_id: str, config: Optional[Dict] = None) -> None:
 
             reel_clips_dir = output_root / f"clips_{kind}"
             reel_clips_dir.mkdir(parents=True, exist_ok=True)
-
-            if use_parallel_clips and len(event_subset) > 5:
-                reel_clips = extract_clips_parallel(
-                    video_path=video_source,
-                    events=event_subset,
-                    output_dir=str(reel_clips_dir),
-                    before=clip_before,
-                    after=clip_after,
-                    max_workers=4,
-                    cancel_event=cancel_event,
-                    executor_callback=register_exec,
-                )
-            else:
-                reel_clips = extract_clips(
-                    video_path=video_source,
-                    events=event_subset,
-                    output_dir=str(reel_clips_dir),
-                    before=clip_before,
-                    after=clip_after,
-                    cancel_event=cancel_event,
-                )
+            reel_clips = _run_clip_extraction(event_subset, reel_clips_dir)
 
             if not reel_clips or is_job_cancelled(video_id):
                 return None
@@ -518,28 +584,7 @@ def run_ocr_processing(video_id: str, config: Optional[Dict] = None) -> None:
             clips_dir.mkdir(parents=True, exist_ok=True)
 
             if events:
-                if use_parallel_clips and len(events) > 5:
-                    logger.info("Using PARALLEL clip extraction")
-                    clips = extract_clips_parallel(
-                        video_path=video_source,
-                        events=events,
-                        output_dir=str(clips_dir),
-                        before=clip_before,
-                        after=clip_after,
-                        max_workers=4,
-                        cancel_event=cancel_event,
-                        executor_callback=register_exec,
-                    )
-                else:
-                    logger.info("Using SEQUENTIAL clip extraction")
-                    clips = extract_clips(
-                        video_path=video_source,
-                        events=events,
-                        output_dir=str(clips_dir),
-                        before=clip_before,
-                        after=clip_after,
-                        cancel_event=cancel_event,
-                    )
+                clips = _run_clip_extraction(events, clips_dir)
 
             if is_job_cancelled(video_id):
                 raise JobCancelledError("Cancelled before supercut assembly")

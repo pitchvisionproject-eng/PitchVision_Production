@@ -6,12 +6,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from api.routes.videos import _resolve_local_media_path
 from scripts.ocr_engine import (
     EventDetector,
+    MERGE_GAP_THRESHOLD,
+    PADDING_AFTER,
+    PADDING_BEFORE,
     ScoreState,
+    _extract_clip_segment,
     _step_score_confirmation,
     calculate_clip_ranges,
+    create_supercut,
+    get_video_duration,
     parse_score,
     reconcile_chunk_events,
 )
+from services.ocr_task import normalize_ocr_job_config
 
 
 class TestParseScoreFormats:
@@ -376,3 +383,249 @@ class TestJobCancelAndDelete:
             assert dest.read_bytes() == b"helloworld"
         finally:
             dest.unlink(missing_ok=True)
+
+
+class TestTrimPaddingAndSmoothClips:
+    def test_default_padding_and_trim_clamping(self):
+        assert PADDING_BEFORE == 10.0
+        assert PADDING_AFTER == 5.0
+        assert MERGE_GAP_THRESHOLD == 4.0
+
+        events = [
+            {"type": "FOUR", "timestamp": 1804.0},
+            {"type": "SIX", "timestamp": 2398.0},
+        ]
+        ranges = calculate_clip_ranges(
+            events,
+            video_duration=3600.0,
+            min_time=1800.0,
+            max_time=2400.0,
+        )
+        assert len(ranges) == 2
+        assert (ranges[0]["start"], ranges[0]["end"]) == (1800.0, 1809.0)
+        assert (ranges[1]["start"], ranges[1]["end"]) == (2388.0, 2400.0)
+
+    def test_normalize_ocr_job_config_validation_and_clamping(self):
+        import pytest
+
+        cfg = normalize_ocr_job_config({"start_time": 10, "end_time": 900}, duration_seconds=600)
+        assert cfg["start_time"] == 10.0
+        assert cfg["end_time"] == 600.0
+        assert cfg["padding_before"] == 10.0
+        assert cfg["padding_after"] == 5.0
+
+        with pytest.raises(ValueError, match="end_time must be greater"):
+            normalize_ocr_job_config({"start_time": 120, "end_time": 120})
+
+        with pytest.raises(ValueError, match="exceeds video duration"):
+            normalize_ocr_job_config({"start_time": 700, "end_time": 800}, duration_seconds=600)
+
+    def test_start_processing_accepts_trim_and_padding_options(self, monkeypatch):
+        import uuid
+        from fastapi.testclient import TestClient
+        from main import app
+        from database.config import SessionLocal
+        from database.models.submission import SubmissionStatus, VideoSubmission
+        from database.models.user import User
+        from database.models.video import HighlightJob, Video
+        from utils.auth import create_access_token
+        import api.routes.storage as storage_route
+
+        sub_id = str(uuid.uuid4())
+        blob_name = f"raw_matches/{uuid.uuid4().hex[:8]}_trim_test.mp4"
+        dest = Path("storage/uploads") / blob_name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"fake-video")
+
+        captured = {}
+
+        def _fake_fallback(submission_id: str, ocr_config=None):
+            captured["submission_id"] = submission_id
+            captured["ocr_config"] = ocr_config
+
+        monkeypatch.setattr(storage_route, "_process_submission_ocr_fallback", _fake_fallback)
+
+        db = SessionLocal()
+        vid_id = None
+        try:
+            owner = db.query(User).filter(User.role == "ADMIN").first() or db.query(User).first()
+            assert owner is not None
+            token = create_access_token(data={"sub": owner.email, "role": owner.role})
+
+            sub = VideoSubmission(
+                id=sub_id,
+                player_id=owner.id,
+                coach_id=owner.id,
+                original_filename="trim_test.mp4",
+                video_url=blob_name,
+                analysis_type="FULL_MATCH",
+                status=SubmissionStatus.PENDING,
+            )
+            db.add(sub)
+            db.commit()
+
+            client = TestClient(app)
+            headers = {"Authorization": f"Bearer {token}"}
+
+            bad = client.post(
+                f"/api/v1/storage/start-processing?submission_id={sub_id}",
+                json={"start_time": 300, "end_time": 100},
+                headers=headers,
+            )
+            assert bad.status_code == 422
+
+            ok = client.post(
+                f"/api/v1/storage/start-processing?submission_id={sub_id}",
+                json={
+                    "start_time": 1800,
+                    "end_time": 2400,
+                    "padding_before": 9,
+                    "padding_after": 4,
+                },
+                headers=headers,
+            )
+            assert ok.status_code == 200
+            assert captured["submission_id"] == sub_id
+            assert captured["ocr_config"]["start_time"] == 1800.0
+            assert captured["ocr_config"]["end_time"] == 2400.0
+            assert captured["ocr_config"]["padding_before"] == 9.0
+            assert captured["ocr_config"]["padding_after"] == 4.0
+
+            video = db.query(Video).filter(Video.file_path == blob_name).first()
+            assert video is not None
+            vid_id = video.id
+            job = db.query(HighlightJob).filter(HighlightJob.video_id == vid_id).first()
+            assert job is not None
+            assert job.config["start_time"] == 1800.0
+            assert job.config["padding_before"] == 9.0
+            assert job.config["padding_after"] == 4.0
+        finally:
+            if vid_id:
+                db.query(HighlightJob).filter(HighlightJob.video_id == vid_id).delete()
+                db.query(Video).filter(Video.id == vid_id).delete()
+            db.query(VideoSubmission).filter(VideoSubmission.id == sub_id).delete()
+            db.commit()
+            db.close()
+            dest.unlink(missing_ok=True)
+
+    def test_smooth_faded_clips_and_supercut_concat(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "match.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=12:size=320x180:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-y", str(src),
+                ],
+                check=True,
+            )
+            c1 = Path(td) / "c1.mp4"
+            c2 = Path(td) / "c2.mp4"
+            ok1, err1 = _extract_clip_segment(str(src), 1.0, 3.0, str(c1), has_audio=True)
+            ok2, err2 = _extract_clip_segment(str(src), 7.0, 3.0, str(c2), has_audio=True)
+            assert ok1 and not err1
+            assert ok2 and not err2
+
+            supercut = Path(td) / "supercut.mp4"
+            out = create_supercut([str(c1), str(c2)], str(supercut))
+            assert out is not None and supercut.exists()
+            dur = get_video_duration(str(supercut))
+            assert 5.1 <= dur <= 5.7
+
+
+class TestAdvancedWicketAndBoundaryAccuracy:
+    def test_parse_score_ignores_hanging_dash_noise_and_repairs_split_slashes(self):
+        assert parse_score("2- 91/7") == ScoreState(91, 7)
+        assert parse_score(".1- 128/9") == ScoreState(128, 9)
+        assert parse_score("94/ /7") == ScoreState(94, 7)
+        assert parse_score("/7 92/") == ScoreState(92, 7)
+        assert parse_score("2/7 92/", prev_wickets=7) == ScoreState(92, 7)
+        assert parse_score("108/ 3/8") == ScoreState(108, 8)
+        assert parse_score("124/ 4/9") == ScoreState(124, 9)
+
+    def test_detector_ignores_stale_overs_and_runs_only_replay_badges(self):
+        det = EventDetector(cooldown_seconds=10.0, history_size=3)
+        for t in (0.0, 1.0, 2.0):
+            det.detect(ScoreState(91, 6), t, overs=(25, 3))
+
+        # Stray '4' replay badge (wickets == -1) must not poison or trigger reset
+        for t in (95.0, 160.0, 161.0):
+            assert det.detect(ScoreState(4, -1), t) is None
+        assert det.last_stable_score == ScoreState(91, 6)
+
+        # Wicket arrives while overs counter still reads (25, 3) (score updates before overs graphic)
+        fired = []
+        for t in (255.0, 256.0, 257.0):
+            ev = det.detect(ScoreState(91, 7), t, overs=(25, 3))
+            if ev:
+                fired.append(ev)
+        assert len(fired) == 1
+        assert fired[0]["type"] == "WICKET"
+        assert fired[0]["timestamp"] == 255.0
+
+    def test_frame_change_detector_catches_equal_histogram_spatial_shift(self):
+        import numpy as np
+        from scripts.ocr_engine import FrameChangeDetector
+
+        det = FrameChangeDetector()
+        img1 = np.zeros((60, 150), dtype=np.uint8)
+        img1[15:35, 20:40] = 255
+
+        # Identical image -> skipped
+        assert det.has_changed(img1) is True
+        assert det.has_changed(img1.copy()) is False
+
+        # Identical pixel count / histogram, shifted position -> caught immediately!
+        img2 = np.zeros((60, 150), dtype=np.uint8)
+        img2[15:35, 90:110] = 255
+        assert det.has_changed(img2) is True
+
+    def test_confirmation_preserves_pre_celebration_wicket_timestamp_across_gap(self):
+        det = EventDetector(cooldown_seconds=10.0, history_size=3)
+        last_valid, cand, cnt = None, None, 0
+        for t in (0.0, 1.0, 2.0, 3.0):
+            _, last_valid, cand, cnt, _ = _step_score_confirmation(
+                det, ScoreState(91, 6), True, t, None, last_valid, cand, cnt
+            )
+
+        # Score changes to 91/7 for 1s at t=255, then hides behind celebration graphic (<empty>) for 15s
+        _, last_valid, cand, cnt, _ = _step_score_confirmation(
+            det, ScoreState(91, 7), True, 255.0, None, last_valid, cand, cnt
+        )
+        for t in (256.0, 260.0, 265.0):
+            _, last_valid, cand, cnt, _ = _step_score_confirmation(
+                det, None, True, t, None, last_valid, cand, cnt
+            )
+
+        fired = []
+        for t in (271.0, 272.0, 273.0):
+            ev, last_valid, cand, cnt, _ = _step_score_confirmation(
+                det, ScoreState(91, 7), True, t, None, last_valid, cand, cnt
+            )
+            if ev:
+                fired.append(ev)
+        assert len(fired) == 1
+        assert fired[0]["type"] == "WICKET"
+        assert fired[0]["timestamp"] == 255.0
+
+    def test_frame_change_detector_catches_equal_histogram_spatial_shift(self):
+        import numpy as np
+        from scripts.ocr_engine import FrameChangeDetector
+
+        det = FrameChangeDetector()
+        img1 = np.zeros((60, 150), dtype=np.uint8)
+        img1[15:35, 20:40] = 255
+
+        # Identical image -> skipped
+        assert det.has_changed(img1) is True
+        assert det.has_changed(img1.copy()) is False
+
+        # Identical pixel count / histogram, shifted position -> caught immediately!
+        img2 = np.zeros((60, 150), dtype=np.uint8)
+        img2[15:35, 90:110] = 255
+        assert det.has_changed(img2) is True

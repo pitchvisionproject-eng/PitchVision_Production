@@ -21,6 +21,7 @@ import argparse
 import subprocess
 import os
 import math
+import uuid
 import time
 import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -350,49 +351,44 @@ class MotionDetector:
 class FrameChangeDetector:
     """Detect when scoreboard ROI has changed to skip redundant OCR."""
     
-    def __init__(self, similarity_threshold: float = 0.95):
+    def __init__(self, similarity_threshold: float = 0.95, spatial_diff_threshold: float = 0.018):
         """
         Args:
             similarity_threshold: Histogram correlation threshold (0-1)
+            spatial_diff_threshold: Minimum fraction of downsampled ROI cells that shifted intensity
         """
         self.threshold = similarity_threshold
+        self.spatial_diff_threshold = spatial_diff_threshold
         self.last_roi_hist = None
+        self.last_roi_small = None
         self.frames_since_change = 0
         self.force_ocr_interval = 10  
     
     def has_changed(self, roi: np.ndarray) -> bool:
         """
-        Check if ROI has changed significantly since last check.
-        
-        Args:
-            roi: Current ROI image
-            
-        Returns:
-            True if ROI has changed and OCR should run
+        Check if ROI changed via histogram or localized spatial diff so single-digit
+        flips (e.g. 6->7 or 8->9 with identical pixel counts) trigger OCR immediately.
         """
         self.frames_since_change += 1
         
-        # Force OCR periodically to avoid drift
-        if self.frames_since_change >= self.force_ocr_interval:
-            self.frames_since_change = 0
-            self.last_roi_hist = None
-            return True
-        
-        # Calculate histogram for comparison (roi from extract_score_roi is already
-        # single-channel — it's the preprocessed binary image, not a raw BGR crop)
         gray = roi if roi.ndim == 2 or roi.shape[2] == 1 else cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        small = cv2.resize(gray, (48, 20), interpolation=cv2.INTER_AREA)
         hist = cv2.calcHist([gray], [0], None, [256], [0, 256])
         cv2.normalize(hist, hist)
-        
-        if self.last_roi_hist is None:
+
+        if self.frames_since_change >= self.force_ocr_interval or self.last_roi_hist is None or self.last_roi_small is None:
+            self.frames_since_change = 0
             self.last_roi_hist = hist
+            self.last_roi_small = small
             return True
-        
-        # Compare histograms
+
         similarity = cv2.compareHist(self.last_roi_hist, hist, cv2.HISTCMP_CORREL)
-        
-        if similarity < self.threshold:
+        diff = np.abs(small.astype(np.int16) - self.last_roi_small.astype(np.int16))
+        changed_ratio = float(np.mean(diff > 60))
+
+        if similarity < self.threshold or changed_ratio > self.spatial_diff_threshold:
             self.last_roi_hist = hist
+            self.last_roi_small = small
             self.frames_since_change = 0
             return True
         
@@ -401,6 +397,7 @@ class FrameChangeDetector:
     def reset(self):
         """Reset detector state (call between chunks)."""
         self.last_roi_hist = None
+        self.last_roi_small = None
         self.frames_since_change = 0
 
 
@@ -873,6 +870,8 @@ def parse_score(text: str, prev_wickets: Optional[int] = None) -> Optional[Score
     Supports:
     - Standard slash/dash/pipe separators: "145/3", "145-3", "145 - 3", "145|3"
     - Embedded labels/overs: "IND 145/3 (18.2)", "SCORE 145-3*", "145/3 T:180"
+    - Broken OCR splits across boxes: "94/ /7" -> 94/7, "/7 92/" -> 92/7, "2/7 92/" -> 92/7
+    - Ignores hanging dash noise before a clean score: "2- 91/7" -> 91/7, ".1- 128/9" -> 128/9
     - Australian wickets-first format when unambiguous: "3/145", "3-145"
     - Space-separated: "145 3"
     - Last-digit heuristic: "1453" -> 145/3 (when prev_wickets context is available)
@@ -881,24 +880,58 @@ def parse_score(text: str, prev_wickets: Optional[int] = None) -> Optional[Score
     if not text or not text.strip():
         return None
 
-    # Normalize pipe/dash/backslash separators between digits before clean_ocr_text
-    # (clean_ocr_text maps '|' -> '1', which would otherwise corrupt '145|3' -> '14513')
-    pre_normalized = re.sub(r'(?<=\d)\s*[|\\–—-]\s*(?=\d)', '/', text)
+    # Step 1: Try clean explicit '/' tokens before converting dashes/pipes (prevents "2- 91/7" -> "91/2")
+    raw_clean = clean_ocr_text(text)
+    slash_collapsed = re.sub(r'/\s*/+', '/', raw_clean)
+    slash_matches = list(re.finditer(r'(?<!\d)(\d{1,3})\s*/\s*(\d{1,3})(?!\d)', slash_collapsed))
+
+    # Step 2: Normalize dashes/pipes/backslash separators only when digits surround them
+    pre_normalized = re.sub(r'(?<=\d)\s*[f|\\–—-]\s*(?=\d)', '/', text)
     text = clean_ocr_text(pre_normalized)
     original = text
 
-    # Normalize remaining separator substitutes to slash
-    normalized = re.sub(r'[f|\\–—-]', '/', text)
+    # Collapse duplicated/spaced slashes like "94/ /7" -> "94/7"
+    normalized = re.sub(r'/\s*/+', '/', text)
+
+    # Reconstruct transposed/duplicated box splits seen on broadcast overlays (e.g. "/7 92/", "2/7 92/", "108/ 3/8")
+    fwd_split = re.search(r'(?<!\d)(\d{1,3})/\s+\d{1,2}/(\d{1,2})(?!\d)', slash_collapsed)
+    if fwd_split:
+        runs_s, wkt_s = int(fwd_split.group(1)), int(fwd_split.group(2))
+        if runs_s <= 999 and 0 <= wkt_s <= 10:
+            return ScoreState(runs_s, wkt_s)
+
+    dup_split = re.search(r'(?<!\d)(\d{1,3})/(\d{1,2})\s+(\d{2,3})/(?!\d)', slash_collapsed)
+    if dup_split and dup_split.group(3).endswith(dup_split.group(1)):
+        runs_s, wkt_s = int(dup_split.group(3)), int(dup_split.group(2))
+        if runs_s <= 999 and 0 <= wkt_s <= 10:
+            return ScoreState(runs_s, wkt_s)
+
+    rev_split = re.search(r'(?<!\d)/(\d{1,2})\s+(\d{1,3})/(?!\d)', slash_collapsed)
+    if rev_split:
+        wkt_s, runs_s = int(rev_split.group(1)), int(rev_split.group(2))
+        if runs_s <= 999 and 0 <= wkt_s <= 10:
+            return ScoreState(runs_s, wkt_s)
 
     # === STRATEGY 1: Explicit separator token ("145/3", "IND 145-3 (18.2)", "3/145") ===
-    sep_match = re.search(r'(?<!\d)(\d{1,3})\s*/\s*(\d{1,3})(?!\d)', normalized)
-    if sep_match:
-        first, second = int(sep_match.group(1)), int(sep_match.group(2))
+    candidate_iter = slash_matches or list(re.finditer(r'(?<!\d)(\d{1,3})\s*/\s*(\d{1,3})(?!\d)', normalized))
+    standard_candidates: List[ScoreState] = []
+    aus_candidates: List[ScoreState] = []
+    for m in candidate_iter:
+        first, second = int(m.group(1)), int(m.group(2))
         if first <= 999 and 0 <= second <= 10:
-            return ScoreState(first, second)
-        # Unambiguous wickets-first format (e.g. "3/145" where second > 10)
-        if 0 <= first <= 10 and 10 < second <= 999:
-            return ScoreState(second, first)
+            standard_candidates.append(ScoreState(first, second))
+        elif 0 <= first <= 10 and 10 < second <= 999:
+            aus_candidates.append(ScoreState(second, first))
+
+    if standard_candidates:
+        if prev_wickets is not None and len(standard_candidates) > 1:
+            matching = [c for c in standard_candidates if c.wickets in (prev_wickets, prev_wickets + 1)]
+            if matching:
+                return max(matching, key=lambda c: c.runs)
+        return standard_candidates[0] if len(standard_candidates) == 1 else max(standard_candidates, key=lambda c: c.runs)
+
+    if aus_candidates:
+        return aus_candidates[0]
 
     # === STRATEGY 2: Space-separated "145 3" ===
     space_match = re.match(r'^(\d{1,3})\s+(\d{1,2})$', original.strip())
@@ -942,6 +975,7 @@ class OCRScoreReader:
         self.config = config
         self.reader = _build_ocr_reader()
         self._preferred_preprocess = "binary"
+        self._light_wins = 0
 
     def _preprocess(self, roi) -> any:
         """Preprocessing pipeline: grayscale -> upscale -> blur -> CLAHE -> OTSU -> invert -> morph."""
@@ -1263,7 +1297,13 @@ class OCRScoreReader:
 
                 parsed = parse_score(raw_text, prev_wickets)
                 if parsed is not None:
-                    self._preferred_preprocess = mode_name
+                    if mode_name == "binary":
+                        self._light_wins = 0
+                        self._preferred_preprocess = "binary"
+                    else:
+                        self._light_wins += 1
+                        if self._light_wins >= 3:
+                            self._preferred_preprocess = "light"
                     return parsed, avg_conf, raw_text
             except Exception as e:
                 logger.debug(f"OCR error: {e}")
@@ -1307,6 +1347,27 @@ class EventDetector:
         self.reset_candidate: Optional[ScoreState] = None
         self.reset_candidate_time = 0.0
         self.pending_change_time: Optional[float] = None
+        self.flash_score: Optional[ScoreState] = None
+        self.flash_time: Optional[float] = None
+
+    def observe_candidate(self, score: ScoreState, timestamp: float) -> None:
+        """Record first sighting time of an incoming candidate score across celebration gaps."""
+        if self.last_stable_score is not None and score != self.last_stable_score:
+            if (
+                self.flash_score == score
+                and self.flash_time is not None
+                and 0.0 <= (timestamp - self.flash_time) <= 25.0
+            ):
+                if self.pending_change_time is None:
+                    self.pending_change_time = self.flash_time
+            else:
+                self.flash_score = score
+                self.flash_time = timestamp
+                if self.pending_change_time is None:
+                    self.pending_change_time = timestamp
+        else:
+            self.flash_score = None
+            self.flash_time = None
 
     def _get_median_score(self) -> Optional[ScoreState]:
         """Calculate median score from history buffer without dropping wickets to 0."""
@@ -1401,19 +1462,23 @@ class EventDetector:
         if not score or not self._is_plausible(score):
             return None
 
-        # New ball logic: skip if same ball
-        if overs and self.last_over:
-            progressed = (overs[0] > self.last_over[0] or (overs[0] == self.last_over[0] and overs[1] > self.last_over[1]))
-            if not progressed:
-                self.runs_history.append(score.runs)
-                self.wickets_history.append(score.wickets)
-                return None
+        # Ignore ambiguous runs-only noise (e.g. stray "4" replay graphics) once real slash scores are active
+        if self.last_stable_score is not None and self.last_stable_score.wickets >= 0 and score.wickets < 0:
+            return None
 
         if overs:
             self.last_over = overs
 
-        # Cooldown
-        if timestamp - self.last_event_time < self.cooldown:
+        # Cooldown (still permit urgent +1 wicket if > 4s elapsed so quick consecutive wickets aren't missed)
+        is_urgent_wicket = (
+            self.last_stable_score is not None
+            and score.wickets >= 0
+            and self.last_stable_score.wickets >= 0
+            and score.wickets == self.last_stable_score.wickets + 1
+            and score.wickets > self.max_wickets_seen
+            and (timestamp - self.last_event_time) >= 4.0
+        )
+        if not is_urgent_wicket and (timestamp - self.last_event_time) < self.cooldown:
             self.runs_history.append(score.runs)
             self.wickets_history.append(score.wickets)
             return None
@@ -1470,6 +1535,8 @@ class EventDetector:
             if stable.wickets >= 0:
                 self.max_wickets_seen = max(self.max_wickets_seen, stable.wickets)
             self.pending_change_time = None
+            self.flash_score = None
+            self.flash_time = None
             return None
 
         # === EVENT DETECTION WITH PRIORITY ===
@@ -1484,6 +1551,8 @@ class EventDetector:
 
         if event:
             emoji = {'WICKET': 'W', 'FOUR': '4', 'SIX': '6'}.get(event['type'], '*')
+            if overs:
+                event['overs'] = f"{overs[0]}.{overs[1]}"
             over_str = f" (Over: {overs[0]}.{overs[1]})" if overs else ""
             logger.info(f"[{self._format_time(event_timestamp)}] {emoji} {event['type']}: "
                        f"{self.last_stable_score} → {stable}{over_str}")
@@ -1493,6 +1562,8 @@ class EventDetector:
         if stable.wickets >= 0:
             self.max_wickets_seen = max(self.max_wickets_seen, stable.wickets)
         self.pending_change_time = None
+        self.flash_score = None
+        self.flash_time = None
         return event
 
     @staticmethod
@@ -1638,6 +1709,7 @@ def auto_calibrate_roi(
     best_score = max(best_cluster, key=lambda d: d['confidence'])
 
     # Pad horizontally to allow growth from 1-digit runs (e.g. 9/0) to 3 digits (245/10)
+    # and keep enough margin around digits for RapidOCR's text detector
     pad_x = 24
     pad_y = 10
     min_x = min(d['x'] for d in best_cluster)
@@ -1889,12 +1961,20 @@ def process_video_optimized(video_path: str, config: ScoreboardConfig,
     # Use parallel processing for any scan window > 2 minutes (120s)
     if auto_parallel and effective_duration > 120:
         worker_count = min(6, max(2, (os.cpu_count() or 4) - 2))
-        chunk_duration = max(60, min(600, int(math.ceil(effective_duration / worker_count))))
-        # Skip full-video FFmpeg re-encoding for <= 30 min videos (direct native ROI cropping is faster & sharper)
-        should_preprocess = effective_duration > 1800
+        chunk_duration = 120 if effective_duration >= 600 else max(60, int(math.ceil(effective_duration / worker_count)))
+        # Only re-encode when video height > 1080p (720p/1080p sources decode natively faster & sharper)
+        src_height = 0
+        try:
+            cap_probe = cv2.VideoCapture(video_path)
+            if cap_probe.isOpened():
+                src_height = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            cap_probe.release()
+        except Exception:
+            src_height = 0
+        should_preprocess = src_height > 1080
         logger.info(
             f"Scan window duration: {effective_duration/60:.1f}min - Using PARALLEL mode "
-            f"({worker_count} workers, {chunk_duration}s chunks, preprocess={should_preprocess})"
+            f"({worker_count} workers, {chunk_duration}s chunks, preprocess={should_preprocess}, height={src_height})"
         )
         return process_video_parallel(
             video_path, config,
@@ -1951,7 +2031,25 @@ def _step_score_confirmation(
         event = detector.detect(effective_score, timestamp, overs) if candidate_count >= 2 else None
         return event, last_valid_score, candidate_score, candidate_count, ocr_ok
 
+    detector.observe_candidate(effective_score, timestamp)
     return None, last_valid_score, effective_score, 1, ocr_ok
+
+
+_WORKER_READER_CACHE: Dict[Tuple, OCRScoreReader] = {}
+
+
+def _get_worker_reader(config: ScoreboardConfig) -> OCRScoreReader:
+    """Reuse a single RapidOCR engine instance per worker process across multiple chunks."""
+    key = (
+        config.roi_x, config.roi_y, config.roi_width, config.roi_height,
+        config.overs_roi_x, config.overs_roi_y, config.overs_roi_width, config.overs_roi_height,
+        config.use_gpu,
+    )
+    reader = _WORKER_READER_CACHE.get(key)
+    if reader is None:
+        reader = OCRScoreReader(config, use_gpu=config.use_gpu)
+        _WORKER_READER_CACHE[key] = reader
+    return reader
 
 # OPTIMIZED PARALLEL PROCESSING FUNCTIONS
 def process_chunk_worker(chunk: Dict, config: ScoreboardConfig, 
@@ -1980,8 +2078,8 @@ def process_chunk_worker(chunk: Dict, config: ScoreboardConfig,
     
     logger.info(f"Chunk {chunk_id}: Processing {start_time:.1f}s - {end_time:.1f}s")
     
-    # Initialize detectors
-    reader = OCRScoreReader(config, use_gpu=config.use_gpu)
+    # Reuse RapidOCR engine across chunks in the same worker process
+    reader = _get_worker_reader(config)
     detector = EventDetector()
     change_detector = FrameChangeDetector() if use_optimization else None
     
@@ -2016,7 +2114,8 @@ def process_chunk_worker(chunk: Dict, config: ScoreboardConfig,
                 ret, frame = video.retrieve()
                 if not ret:
                     break
-                timestamp = frame_count / fps
+                raw_msec = video.get(cv2.CAP_PROP_POS_MSEC)
+                timestamp = (raw_msec / 1000.0) if raw_msec > 0 else (frame_count / fps)
                 processed += 1
                 
                 # Extract ROI
@@ -2097,6 +2196,8 @@ def process_video_parallel(video_path: str, config: ScoreboardConfig,
 
     trim_start = float(config.start_time or 0.0)
     trim_end = float(config.end_time) if getattr(config, 'end_time', None) is not None else None
+    # Allow a 3s confirmation tail past trim_end so events near the end confirm reliably before filtering
+    scan_trim_end = (trim_end + 3.0) if trim_end is not None else None
 
     # Step 1: Optional preprocessing
     processed_video = video_path
@@ -2106,13 +2207,13 @@ def process_video_parallel(video_path: str, config: ScoreboardConfig,
         temp_dir = Path(tempfile.gettempdir()) / "cricket_ocr"
         temp_dir.mkdir(parents=True, exist_ok=True)
 
-        preprocessed_path = str(temp_dir / f"preprocessed_{Path(video_path).stem}.mp4")
+        preprocessed_path = str(temp_dir / f"preprocessed_{Path(video_path).stem}_{uuid.uuid4().hex[:8]}.mp4")
         processed_video = VideoPreprocessor.preprocess_video(
             video_path, preprocessed_path,
             target_height=720,
             target_fps=15,
             trim_start=trim_start,
-            trim_end=trim_end,
+            trim_end=scan_trim_end,
             cancel_event=cancel_event,
         )
         if processed_video != video_path:
@@ -2132,12 +2233,12 @@ def process_video_parallel(video_path: str, config: ScoreboardConfig,
     logger.info(f"Step 2: Creating chunks ({chunk_duration}s each)...")
     chunker = VideoChunker(chunk_duration_sec=chunk_duration)
     if timestamp_offset:
-        # processed_video was trimmed to [trim_start, trim_end] and now starts at 0
+        # processed_video was trimmed to [trim_start, scan_trim_end] and now starts at 0
         chunker_start = 0.0
-        chunker_end = (trim_end - trim_start) if trim_end is not None else None
+        chunker_end = (scan_trim_end - trim_start) if scan_trim_end is not None else None
     else:
         chunker_start = trim_start
-        chunker_end = trim_end
+        chunker_end = scan_trim_end
     chunks = chunker.create_chunks(processed_video, start_time=chunker_start, end_time=chunker_end)
     
     # Step 3: Process chunks in parallel
@@ -2200,6 +2301,11 @@ def process_video_parallel(video_path: str, config: ScoreboardConfig,
     all_events = remove_duplicate_events(all_events, time_window=25.0)
     # Reconcile cross-chunk false resets and duplicate wickets
     all_events = reconcile_chunk_events(all_events)
+    if trim_start > 0 or trim_end is not None:
+        all_events = [
+            e for e in all_events
+            if e['timestamp'] >= trim_start and (trim_end is None or e['timestamp'] <= trim_end)
+        ]
     
     # Calculate aggregate stats
     total_frames = sum(s['processed_frames'] for s in all_stats)
@@ -2382,11 +2488,12 @@ def process_video(video_path: str, config: ScoreboardConfig, sample_interval: fl
     batsman_read_interval = 2  # Read batsmen details every 2 successful score reads
 
     end_time = getattr(config, 'end_time', None)
+    scan_end = (float(end_time) + 3.0) if end_time is not None else None
 
     try:
         while True:
             _raise_if_cancelled(cancel_event)
-            if end_time is not None and (frame_count / fps) >= end_time:
+            if scan_end is not None and (frame_count / fps) >= scan_end:
                 logger.info(f"Reached end_time cutoff ({end_time}s), stopping scan")
                 break
 
@@ -2397,7 +2504,8 @@ def process_video(video_path: str, config: ScoreboardConfig, sample_interval: fl
                 ret, frame = video.retrieve()
                 if not ret:
                     break
-                timestamp = frame_count / fps
+                raw_msec = video.get(cv2.CAP_PROP_POS_MSEC)
+                timestamp = (raw_msec / 1000.0) if raw_msec > 0 else (frame_count / fps)
                 processed += 1
 
                 debug_path = str(debug_dir / f"frame_{processed:05d}") if debug_mode and processed % 10 == 0 else None
@@ -2498,7 +2606,20 @@ def process_video(video_path: str, config: ScoreboardConfig, sample_interval: fl
     finally:
         video.release()
 
+    if start_time > 0 or end_time is not None:
+        events = [
+            e for e in events
+            if e['timestamp'] >= float(start_time or 0.0) and (end_time is None or e['timestamp'] <= float(end_time))
+        ]
+
     # Summary
+    if end_time is not None or float(config.start_time or 0.0) > 0:
+        min_t = float(config.start_time or 0.0)
+        events = [
+            e for e in events
+            if e['timestamp'] >= min_t and (end_time is None or e['timestamp'] <= float(end_time))
+        ]
+
     total = max(processed, 1)
     logger.info("-" * 60)
     logger.info(f"Analysis complete: {processed} frames")
@@ -2632,6 +2753,7 @@ def process_video_streaming(
     logger.info("Confidence threshold: %.2f", min_confidence)
 
     end_time = getattr(config, 'end_time', None)
+    scan_end = (float(end_time) + 3.0) if end_time is not None else None
 
     processed = 0
     for _, timestamp, frame in _iter_ffmpeg_sampled_frames(
@@ -2641,7 +2763,7 @@ def process_video_streaming(
         max_frames=max_frames,
     ):
         _raise_if_cancelled(cancel_event)
-        if end_time is not None and timestamp >= end_time:
+        if scan_end is not None and timestamp >= scan_end:
             logger.info(f"Reached end_time cutoff ({end_time}s), stopping stream")
             break
 
@@ -2687,6 +2809,13 @@ def process_video_streaming(
                 len(events),
             )
 
+    if end_time is not None or float(config.start_time or 0.0) > 0:
+        min_t = float(config.start_time or 0.0)
+        events = [
+            e for e in events
+            if e['timestamp'] >= min_t and (end_time is None or e['timestamp'] <= float(end_time))
+        ]
+
     total = max(processed, 1)
     logger.info("-" * 60)
     logger.info("Streaming analysis complete: %s frames", processed)
@@ -2698,12 +2827,26 @@ def process_video_streaming(
 
 
 # OUTPUT GENERATION
-# Clip extraction padding (seconds) - captures bowler run-up and crowd reaction
-PADDING_BEFORE: float = 12.0
-PADDING_AFTER: float = 10.0
+# Clip extraction padding (seconds) - captures bowler run-up + delivery + celebration with zero trailing junk
+PADDING_BEFORE: float = 10.0
+PADDING_AFTER: float = 5.0
 
-# Smart merge threshold: if gap between clips is <= this, merge into one continuous clip
-MERGE_GAP_THRESHOLD: float = 7.0
+# Smart merge threshold: merge clips only when closely spaced to avoid dragging idle dead-ball footage
+MERGE_GAP_THRESHOLD: float = 4.0
+
+
+def _has_audio_stream(video_path: str) -> bool:
+    """Return True if the video source contains at least one audio stream."""
+    cmd = [
+        'ffprobe', '-v', 'error', '-select_streams', 'a:0',
+        '-show_entries', 'stream=codec_type',
+        '-of', 'default=noprint_wrappers=1:nokey=1', video_path,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        return res.returncode == 0 and bool(res.stdout.strip())
+    except (subprocess.SubprocessError, OSError):
+        return False
 
 
 def get_video_duration(video_path: str) -> float:
@@ -2726,39 +2869,40 @@ def calculate_clip_ranges(
     video_duration: float,
     padding_before: float = PADDING_BEFORE,
     padding_after: float = PADDING_AFTER,
-    merge_gap: float = MERGE_GAP_THRESHOLD
+    merge_gap: float = MERGE_GAP_THRESHOLD,
+    min_time: float = 0.0,
+    max_time: Optional[float] = None,
 ) -> List[Dict]:
     """
-    Calculate merged clip ranges from event timestamps.
-    
-    Applies padding to each event and merges overlapping/nearby clips to create
-    smooth, continuous highlight segments instead of choppy individual cuts.
-    
-    Args:
-        events: List of detected events with 'timestamp' key
-        video_duration: Total video duration in seconds (for bounds checking)
-        padding_before: Seconds to include before event (bowler run-up)
-        padding_after: Seconds to include after event (crowd reaction)
-        merge_gap: If gap between clips is <= this, merge into one clip
-    
-    Returns:
-        List of merged clip ranges: [{'start': float, 'end': float, 'events': List[Dict]}]
+    Calculate merged clip ranges from event timestamps, bounded cleanly within [min_time, max_time].
     """
     if not events:
         return []
-    
-    # Step 1: Create raw time ranges with padding (bounds-checked)
+
+    lower_bound = max(0.0, float(min_time or 0.0))
+    upper_bound = min(video_duration, float(max_time)) if max_time is not None else video_duration
+    if upper_bound <= lower_bound:
+        return []
+
+    sorted_events = sorted(events, key=lambda e: e['timestamp'])
+
+    # Step 1: Create raw time ranges with padding (strictly bounded to trim window & duration)
     raw_ranges = []
-    for event in events:
+    for event in sorted_events:
         ts = event['timestamp']
-        start = max(0.0, ts - padding_before)
-        end = min(video_duration, ts + padding_after)
+        start = max(lower_bound, ts - padding_before)
+        end = min(upper_bound, ts + padding_after)
+        if end - start < 0.5:
+            continue
         raw_ranges.append({
             'start': start,
             'end': end,
             'events': [event]
         })
-    
+
+    if not raw_ranges:
+        return []
+
     # Step 2: Sort by start time
     raw_ranges.sort(key=lambda r: r['start'])
     
@@ -2768,16 +2912,12 @@ def calculate_clip_ranges(
     for current in raw_ranges[1:]:
         last = merged[-1]
         
-        # Merge condition: current starts within (last.end + merge_gap)
-        # This handles both overlapping clips and clips that are close together
         if current['start'] <= last['end'] + merge_gap:
-            # Extend the last range to include current
             last['end'] = max(last['end'], current['end'])
             last['events'].extend(current['events'])
             logger.debug(f"Merged clips: {last['start']:.1f}s - {last['end']:.1f}s "
                         f"({len(last['events'])} events)")
         else:
-            # Gap too large - start a new clip
             merged.append(current)
     
     logger.info(f"Clip coalescing: {len(events)} events → {len(merged)} clips")
@@ -2790,12 +2930,21 @@ def calculate_clip_ranges(
     return merged
 
 
-def _extract_clip_segment(video_path: str, start: float, duration: float, output_path: str) -> Tuple[bool, str]:
+def _extract_clip_segment(
+    video_path: str,
+    start: float,
+    duration: float,
+    output_path: str,
+    has_audio: Optional[bool] = None,
+) -> Tuple[bool, str]:
     """
-    Cut a single clip with frame-accurate re-encoding (avoids 5-10s keyframe drift
-    from `-c copy` and guarantees uniform streams for concat supercut).
-    Falls back to stream copy if re-encoding fails.
+    Cut a single clip with frame-accurate seeking, clean zero-based PTS timestamps,
+    and uniform audio/video streams ready for smooth xfade supercut stitching.
     """
+    if duration <= 0.2:
+        return False, "Clip duration too short"
+
+    audio_present = _has_audio_stream(video_path) if has_audio is None else has_audio
     encode_cmd = [
         'ffmpeg', '-hide_banner', '-loglevel', 'error',
         '-ss', f"{start:.3f}",
@@ -2803,12 +2952,21 @@ def _extract_clip_segment(video_path: str, start: float, duration: float, output
         '-t', f"{duration:.3f}",
         '-map', '0:v:0',
         '-map', '0:a?',
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+        '-g', '30',
         '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac', '-b:a', '128k',
+    ]
+    if audio_present:
+        encode_cmd.extend(['-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2'])
+    else:
+        encode_cmd.append('-an')
+    encode_cmd.extend([
+        '-avoid_negative_ts', 'make_zero',
+        '-fflags', '+genpts',
         '-movflags', '+faststart',
         '-y', str(output_path),
-    ]
+    ])
+
     result = subprocess.run(encode_cmd, capture_output=True)
     if result.returncode == 0:
         return True, ""
@@ -2819,7 +2977,7 @@ def _extract_clip_segment(video_path: str, start: float, duration: float, output
         '-i', video_path,
         '-t', f"{duration:.3f}",
         '-c', 'copy',
-        '-avoid_negative_ts', '1',
+        '-avoid_negative_ts', 'make_zero',
         '-y', str(output_path),
     ]
     fallback = subprocess.run(copy_cmd, capture_output=True)
@@ -2832,8 +2990,9 @@ def extract_single_clip_worker(args: Tuple) -> Optional[str]:
     """
     Worker function to extract a single clip in parallel.
     """
-    video_path, start, duration, output_path, clip_name = args
-    ok, err = _extract_clip_segment(video_path, start, duration, output_path)
+    video_path, start, duration, output_path, clip_name = args[:5]
+    has_audio = args[5] if len(args) > 5 else None
+    ok, err = _extract_clip_segment(video_path, start, duration, output_path, has_audio=has_audio)
     if ok:
         size = Path(output_path).stat().st_size / (1024 * 1024)
         logger.debug(f"{clip_name} ({duration:.1f}s, {size:.1f} MB)")
@@ -2852,21 +3011,11 @@ def extract_clips_parallel(
     max_workers: int = 4,
     cancel_event=None,
     executor_callback=None,
+    min_time: float = 0.0,
+    max_time: Optional[float] = None,
 ) -> List[str]:
     """
     OPTIMIZED: Extract clips in parallel using ProcessPoolExecutor.
-    
-    Args:
-        video_path: Path to source video
-        events: List of detected events
-        output_dir: Directory for output clips
-        before: Seconds before event
-        after: Seconds after event
-        merge_gap: Merge threshold
-        max_workers: Number of parallel workers
-        
-    Returns:
-        List of paths to extracted clips
     """
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     
@@ -2877,19 +3026,20 @@ def extract_clips_parallel(
     logger.info(f"PARALLEL Clip Extraction ({max_workers} workers)")
     start_time = time.time()
     
-    # Get video duration and calculate clip ranges
     video_duration = get_video_duration(video_path)
-    clip_ranges = calculate_clip_ranges(events, video_duration, before, after, merge_gap)
+    has_audio = _has_audio_stream(video_path)
+    clip_ranges = calculate_clip_ranges(
+        events, video_duration, before, after, merge_gap,
+        min_time=min_time, max_time=max_time,
+    )
     
     logger.info(f"Extracting {len(clip_ranges)} clips (padding: {before}s before, {after}s after)")
     
-    # Prepare tasks for parallel execution
     tasks = []
     for i, clip_range in enumerate(clip_ranges):
         start = clip_range['start']
         duration = clip_range['end'] - start
         
-        # Generate filename
         event_types = '_'.join(sorted(set(e['type'] for e in clip_range['events'])))
         player_names = [e.get('batsman', 'Unknown') for e in clip_range['events']]
         known_names = [n for n in player_names if n != 'Unknown']
@@ -2899,9 +3049,8 @@ def extract_clips_parallel(
         clip_name = f"{safe_player}_{event_types}_{int(start)}s.mp4"
         clip_path = Path(output_dir) / clip_name
         
-        tasks.append((video_path, start, duration, str(clip_path), clip_name))
+        tasks.append((video_path, start, duration, str(clip_path), clip_name, has_audio))
     
-    # Execute in parallel and collect in submission order to preserve timeline chronology
     _raise_if_cancelled(cancel_event)
     clips = []
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
@@ -2916,7 +3065,7 @@ def extract_clips_parallel(
                 clips.append(result)
     
     elapsed = time.time() - start_time
-    logger.info(f"Extracted {len(clips)} clips in {elapsed:.1f}s ({len(clips)/elapsed:.1f} clips/s)")
+    logger.info(f"Extracted {len(clips)} clips in {elapsed:.1f}s ({len(clips)/max(elapsed, 0.01):.1f} clips/s)")
     
     return clips
 
@@ -2929,40 +3078,26 @@ def extract_clips(
     after: float = PADDING_AFTER,
     merge_gap: float = MERGE_GAP_THRESHOLD,
     cancel_event=None,
+    min_time: float = 0.0,
+    max_time: Optional[float] = None,
 ) -> List[str]:
     """
     Extract video clips around detected events using FFmpeg with smart merging.
-    
-    Applies configurable padding to capture bowler run-up and crowd reaction,
-    then merges nearby clips to prevent choppy playback when events occur
-    back-to-back (e.g., consecutive boundaries).
-    
-    Args:
-        video_path: Path to source video
-        events: List of detected events with 'timestamp' key
-        output_dir: Directory for output clips
-        before: Seconds of padding before each event
-        after: Seconds of padding after each event
-        merge_gap: Merge clips if gap between them is <= this value
-    
-    Returns:
-        List of paths to extracted clip files
     """
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    video_id = Path(video_path).stem
     clips = []
     
     if not events:
         logger.warning("No events to extract clips from")
         return clips
     
-    # Get video duration for bounds checking
     video_duration = get_video_duration(video_path)
+    has_audio = _has_audio_stream(video_path)
     logger.info(f"Video duration: {video_duration:.1f}s")
     
-    # Calculate merged clip ranges
     clip_ranges = calculate_clip_ranges(
-        events, video_duration, before, after, merge_gap
+        events, video_duration, before, after, merge_gap,
+        min_time=min_time, max_time=max_time,
     )
     
     logger.info(f"\nExtracting {len(clip_ranges)} clips "
@@ -2975,21 +3110,15 @@ def extract_clips(
         duration = end - start
         event_count = len(clip_range['events'])
         
-        # Generate descriptive filename with player name attribution
         event_types = '_'.join(sorted(set(e['type'] for e in clip_range['events'])))
-        
-        # Extract player names from events (prioritize known names over 'Unknown')
         player_names = [e.get('batsman', 'Unknown') for e in clip_range['events']]
         known_names = [n for n in player_names if n != 'Unknown']
         primary_player = known_names[0] if known_names else 'Unknown'
-        
-        # Format: PlayerName_EventType_Timestamp.mp4
-        # Sanitize player name for filesystem (remove any remaining special chars)
         safe_player = re.sub(r'[^A-Za-z0-9]', '', primary_player)
         clip_name = f"{safe_player}_{event_types}_{int(start)}s.mp4"
         clip_path = Path(output_dir) / clip_name
         
-        ok, err = _extract_clip_segment(video_path, start, duration, str(clip_path))
+        ok, err = _extract_clip_segment(video_path, start, duration, str(clip_path), has_audio=has_audio)
         if ok:
             clips.append(str(clip_path))
             size = clip_path.stat().st_size / (1024 * 1024)
@@ -3001,20 +3130,98 @@ def extract_clips(
     return clips
 
 
-def create_supercut(clips: List[str], output_path: str) -> Optional[str]:
-    """Concatenate clips into highlight reel."""
+def create_supercut(
+    clips: List[str],
+    output_path: str,
+    transition_duration: float = 0.6,
+) -> Optional[str]:
+    """
+    Assemble highlight clips into a smooth supercut using unhurried broadcast-style
+    dip-to-black video/audio crossfades (xfade + acrossfade), falling back to
+    faststream concat if a clip lacks audio or xfade fails.
+    """
     if not clips:
         return None
+
+    if len(clips) >= 2 and len(clips) <= 25:
+        durations = [get_video_duration(c) for c in clips]
+        if all(d != float('inf') and d >= 1.5 for d in durations):
+            d = min(float(transition_duration), min(durations) * 0.35)
+            all_have_audio = all(_has_audio_stream(c) for c in clips)
+
+            filter_parts: List[str] = []
+            for idx in range(len(clips)):
+                filter_parts.append(f"[{idx}:v]settb=AVTB,setpts=PTS-STARTPTS[v{idx}]")
+                if all_have_audio:
+                    filter_parts.append(f"[{idx}:a]asetpts=PTS-STARTPTS[a{idx}]")
+
+            cur_v = "v0"
+            cur_a = "a0"
+            cumulative = durations[0]
+            for idx in range(1, len(clips)):
+                offset = max(0.0, cumulative - d)
+                next_v = f"vx{idx}"
+                filter_parts.append(
+                    f"[{cur_v}][v{idx}]xfade=transition=fadeblack:duration={d:.3f}:offset={offset:.3f}[{next_v}]"
+                )
+                cur_v = next_v
+
+                if all_have_audio:
+                    next_a = f"ax{idx}"
+                    filter_parts.append(
+                        f"[{cur_a}][a{idx}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{next_a}]"
+                    )
+                    cur_a = next_a
+
+                cumulative += durations[idx] - d
+
+            # Subtle opening/closing fade on the full reel
+            reel_out_st = max(0.0, cumulative - 0.5)
+            filter_parts.append(
+                f"[{cur_v}]fade=t=in:st=0:d=0.400,fade=t=out:st={reel_out_st:.3f}:d=0.500[vout]"
+            )
+            if all_have_audio:
+                filter_parts.append(
+                    f"[{cur_a}]afade=t=in:st=0:d=0.350,afade=t=out:st={reel_out_st:.3f}:d=0.450[aout]"
+                )
+
+            cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error']
+            for clip in clips:
+                cmd.extend(['-i', str(Path(clip).absolute())])
+            cmd.extend(['-filter_complex', ';'.join(filter_parts), '-map', '[vout]'])
+            if all_have_audio:
+                cmd.extend(['-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2'])
+            else:
+                cmd.append('-an')
+            cmd.extend([
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+                '-pix_fmt', 'yuv420p',
+                '-movflags', '+faststart',
+                '-y', str(output_path),
+            ])
+            xfade_res = subprocess.run(cmd, capture_output=True)
+            if xfade_res.returncode == 0 and Path(output_path).exists():
+                size = Path(output_path).stat().st_size / (1024 * 1024)
+                logger.info(f"🎬 Supercut created with {d:.2f}s fadeblack xfade: {output_path} ({size:.1f} MB)")
+                return output_path
+            logger.warning(
+                "xfade supercut failed (%s); falling back to concat",
+                xfade_res.stderr.decode(errors='ignore')[:200],
+            )
 
     concat_file = Path(output_path).with_suffix('.txt')
     with open(concat_file, 'w') as f:
         for clip in clips:
             f.write(f"file '{Path(clip).absolute()}'\n")
 
-    cmd = ['ffmpeg', '-f', 'concat', '-safe', '0', '-i', str(concat_file),
-           '-c', 'copy', '-y', str(output_path)]
+    cmd = [
+        'ffmpeg', '-hide_banner', '-loglevel', 'error',
+        '-f', 'concat', '-safe', '0', '-i', str(concat_file),
+        '-c', 'copy', '-fflags', '+genpts', '-movflags', '+faststart',
+        '-y', str(output_path),
+    ]
     result = subprocess.run(cmd, capture_output=True)
-    concat_file.unlink()
+    concat_file.unlink(missing_ok=True)
 
     if result.returncode == 0:
         size = Path(output_path).stat().st_size / (1024 * 1024)
@@ -3320,6 +3527,12 @@ def main():
         debug_mode=args.debug_mode,
         min_confidence=args.min_confidence
     )
+
+    if start_time > 0 or end_time is not None:
+        events = [
+            e for e in events
+            if e['timestamp'] >= float(start_time or 0.0) and (end_time is None or e['timestamp'] <= float(end_time))
+        ]
 
     # Summary
     counts = {}

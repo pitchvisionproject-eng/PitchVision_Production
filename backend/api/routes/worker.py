@@ -37,7 +37,7 @@ from database.crud.submission import (
     save_analysis_results,
 )
 from dependencies.quota_gate import increment_usage
-from services.ocr_task import run_ocr_processing
+from services.ocr_task import normalize_ocr_job_config, run_ocr_processing
 from services.usage_service import report_ocr_usage
 
 logger = logging.getLogger(__name__)
@@ -204,16 +204,20 @@ def _run_ocr_highlights_pipeline(db: Session, sub: VideoSubmission, blob_name: s
         db.refresh(job)
 
     logger.info("OCR highlights pipeline starting — submission=%s video=%s", sub.id, video.id)
-    run_ocr_processing(video.id, config={"padding_before": 12, "padding_after": 10})
+    effective_config = normalize_ocr_job_config(job.config if isinstance(job.config, dict) else None)
+    run_ocr_processing(video.id, config=effective_config)
 
     db.expire_all()
     video = db.query(Video).filter(Video.id == video.id).first()
     job = db.query(HighlightJob).filter(HighlightJob.video_id == video.id).first()
 
-    if video and video.status == VideoStatus.COMPLETED.value and job and job.supercut_path:
+    if video and video.status == VideoStatus.COMPLETED.value:
         sub.status = SubmissionStatus.DRAFT_REVIEW
-        sub.annotated_video_url = job.supercut_path
-        sub.ai_draft_text = "OCR highlights generated successfully."
+        if job and job.supercut_path:
+            sub.annotated_video_url = job.supercut_path
+            sub.ai_draft_text = "OCR highlights generated successfully."
+        else:
+            sub.ai_draft_text = "OCR analysis completed with 0 highlights detected."
         db.commit()
         logger.info("OCR highlights completed — submission=%s video=%s", sub.id, video.id)
         return ProcessVideoResponse(submission_id=sub.id, status=sub.status.value, pdf_blob=None)
