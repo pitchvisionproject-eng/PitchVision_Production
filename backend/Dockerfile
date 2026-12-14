@@ -44,6 +44,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxrender1 \
     libglvnd0 \
     libgl1 \
+    libegl1 \
+    libglx0 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -70,7 +72,7 @@ EXPOSE 8080
 
 CMD exec gunicorn main:app \
     --bind 0.0.0.0:$PORT \
-    --workers 2 \
+    --workers ${WEB_CONCURRENCY:-1} \
     --worker-class uvicorn.workers.UvicornWorker \
     --timeout 3600 \
     --graceful-timeout 30 \

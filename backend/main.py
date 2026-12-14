@@ -422,6 +422,7 @@ def read_root():
     }
 
 
+@app.get("/health", tags=["health"])
 @app.get("/api/v1/health", tags=["health"])
 def health_check():
     """Health check endpoint."""
