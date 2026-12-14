@@ -631,16 +631,19 @@ if BATTING_MEDIAPIPE_AVAILABLE:
             self.mp_pose = mp_pose_module
             self.mp_drawing = mp_drawing_module
             self.pose_connections = POSE_CONNECTIONS
-            try:
-                self.pose = self.mp_pose.Pose(
+            self._pose = None
+
+        @property
+        def pose(self):
+            if self._pose is None:
+                self._pose = self.mp_pose.Pose(
                     static_image_mode=False,
                     model_complexity=1,
                     enable_segmentation=False,
                     min_detection_confidence=0.7,
                     min_tracking_confidence=0.7,
                 )
-            except Exception as e:
-                raise e
+            return self._pose
 
         # ----- Geometry helpers -----
         @staticmethod
