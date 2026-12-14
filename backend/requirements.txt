@@ -30,18 +30,18 @@ python-jose[cryptography]>=3.3.0
 
 # Video Processing
 yt-dlp>=2025.1.15            # YouTube downloader — web_creator/mweb client support
-opencv-python-headless>=4.8.1  # Video analysis 
+opencv-python-headless>=4.8.1,<5  # Video analysis 
 
 # Machine Learning & OCR
 # torch and torchvision removed — inference now runs through rapidocr-onnxruntime which carries its own ONNX detection + recognition models and has no PyTorch dep.
-numpy>=1.26.2
+numpy>=1.26.2,<2
 scipy>=1.10.0
 onnxruntime>=1.17.0
 rapidocr-onnxruntime>=1.3.22
 
 # Pose Estimation (Cloud Run worker)
 # Pinned to last version that ships the legacy mp.solutions.pose API.
-mediapipe==0.10.14           # MediaPipe pose estimation — requires libegl1 + libglx0 at runtime
+mediapipe==0.10.21           # MediaPipe pose estimation — requires libegl1 + libglx0 at runtime
 
 # NOTE: OCR highlight processing is executed by /internal/worker/process-video in Cloud Run,
 # so EasyOCR and its dependencies must be present in the deployed image.
