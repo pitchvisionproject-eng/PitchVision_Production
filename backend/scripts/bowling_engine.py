@@ -608,18 +608,20 @@ if MEDIAPIPE_AVAILABLE:
             self.mp_pose = mp_pose_module
             self.mp_drawing = mp_drawing_module
             self.pose_connections = POSE_CONNECTIONS
-            
-            # Reduced model_complexity from 2 to 1 for better stability
-            try:
-                self.pose = self.mp_pose.Pose(
+            self._pose = None
+
+        @property
+        def pose(self):
+            if self._pose is None:
+                # Reduced model_complexity from 2 to 1 for better stability
+                self._pose = self.mp_pose.Pose(
                     static_image_mode=False,
-                    model_complexity=1, 
+                    model_complexity=1,
                     enable_segmentation=False,
                     min_detection_confidence=0.7,
-                    min_tracking_confidence=0.7
+                    min_tracking_confidence=0.7,
                 )
-            except Exception as e:
-                raise e
+            return self._pose
 
         def calculate_angle(self, a, b, c):
             a, b, c = np.array(a), np.array(b), np.array(c)
