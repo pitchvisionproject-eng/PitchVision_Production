@@ -5,10 +5,13 @@ import { SpeedInsights } from '@vercel/speed-insights/react'
 import './index.css'
 import AppRouter from './routes.tsx'
 
+const isVercelHost =
+  typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app')
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <AppRouter />
-    <Analytics />
-    <SpeedInsights />
+    {isVercelHost && <Analytics />}
+    {isVercelHost && <SpeedInsights />}
   </StrictMode>,
 )
