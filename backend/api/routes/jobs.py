@@ -16,6 +16,7 @@ from schemas.video import JobTriggerRequest, JobStatusResponse, JobResultRespons
 from services.ocr_task import (
     cleanup_local_video_artifacts,
     clear_job_cancellation,
+    normalize_ocr_job_config,
     request_job_cancellation,
     run_ocr_processing,
 )
@@ -150,6 +151,14 @@ async def trigger_ocr_job(
             detail="You don't have permission to process this video",
         )
 
+    try:
+        normalized_config = normalize_ocr_job_config(request.config, duration_seconds=video.duration_seconds)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
     # Refuse to re-queue a job that is actively running.
     existing_job = db.query(HighlightJob).filter(HighlightJob.video_id == video.id).first()
     if existing_job and existing_job.status == VideoStatus.PROCESSING.value:
@@ -167,11 +176,13 @@ async def trigger_ocr_job(
         existing_job.supercut_path = None
         existing_job.boundaries_supercut_path = None
         existing_job.wickets_supercut_path = None
+        existing_job.config = normalized_config
         job = existing_job
     else:
         job = HighlightJob(
             video_id=video.id,
             status=VideoStatus.PENDING.value,
+            config=normalized_config,
         )
         db.add(job)
 
@@ -186,15 +197,16 @@ async def trigger_ocr_job(
     logger.info("Triggering OCR job — video=%s user=%s sub_role=%s", video.id, current_user.email, sub_role)
 
     # Dispatch OCR task — routes to priority queue for coach_pro / academy.
-    _enqueue_ocr_task(video.id, request.config, sub_role, background_tasks)
+    _enqueue_ocr_task(video.id, normalized_config, sub_role, background_tasks)
 
     # Reserve estimated OCR hours immediately at dispatch.
     # Uses the atomic check-and-increment so two simultaneous trigger requests cannot both succeed when the user is near their monthly OCR limit.
     # A custom start_time/end_time window only scans that slice of the video, so bill for the requested window rather than the full source duration.
-    window_start = request.config.get("start_time") if request.config else None
-    window_end = request.config.get("end_time") if request.config else None
-    if window_start is not None and window_end is not None:
-        estimated_hours = max(0.0, float(window_end) - float(window_start)) / 3600.0
+    window_start = float(normalized_config.get("start_time") or 0.0)
+    window_end = normalized_config.get("end_time")
+    if window_end is not None or window_start > 0:
+        effective_end = float(window_end) if window_end is not None else float(video.duration_seconds or 0)
+        estimated_hours = max(0.0, effective_end - window_start) / 3600.0
     else:
         estimated_hours = (video.duration_seconds or 0) / 3600.0
     if estimated_hours > 0 and current_user.role != "ADMIN":

@@ -8,6 +8,8 @@ import { Progress } from "../ui/Progress";
 import { formatFileSize } from "../../lib/utils";
 import { resolveMediaUrl, videosApi } from "../../lib/api";
 import { useSubscriptionStore } from "../../stores/authStore";
+import { validateOcrTimingOptions } from "../../utils/time";
+import OcrTimingFields from "./OcrTimingFields";
 
 type UploadStatus = "idle" | "ready" | "requesting" | "uploading" | "finishing" | "done" | "error";
 
@@ -160,6 +162,10 @@ export default function HeavyVideoUploader({
   const [file, setFile] = useState<File | null>(null);
   const [state, setState] = useState<UploadState>(initialState);
   const [paused, setPaused] = useState(false);
+  const [timelineStart, setTimelineStart] = useState("");
+  const [timelineEnd, setTimelineEnd] = useState("");
+  const [paddingBefore, setPaddingBefore] = useState("");
+  const [paddingAfter, setPaddingAfter] = useState("");
   const [generatedHighlights, setGeneratedHighlights] = useState<GeneratedVideoItem[]>([]);
   const [loadingGenerated, setLoadingGenerated] = useState(false);
   const [deletingHighlightId, setDeletingHighlightId] = useState<string | null>(null);
@@ -177,6 +183,10 @@ export default function HeavyVideoUploader({
     }
     setPaused(false);
     setFile(null);
+    setTimelineStart("");
+    setTimelineEnd("");
+    setPaddingBefore("");
+    setPaddingAfter("");
     setState(initialState);
     if (inputRef.current) inputRef.current.value = "";
   }, []);
@@ -253,7 +263,15 @@ export default function HeavyVideoUploader({
   );
 
   const triggerProcessing = useCallback(
-    async (submissionId: string) => {
+    async (
+      submissionId: string,
+      timingConfig?: {
+        start_time?: number;
+        end_time?: number;
+        padding_before?: number;
+        padding_after?: number;
+      },
+    ) => {
       if (!submissionId) {
         throw new Error("Missing submission_id from resumable-session response.");
       }
@@ -266,12 +284,17 @@ export default function HeavyVideoUploader({
       });
       console.log("[HeavyVideoUploader] /confirm-upload succeeded");
 
-      console.log("[HeavyVideoUploader] Calling /start-processing for:", submissionId);
-      await axios.post(`${API_BASE_URL}${startProcessingPath}`, null, {
-        params: { submission_id: submissionId },
-        headers: buildHeaders(),
-        timeout: 60000,
-      });
+      const hasTimingPayload = timingConfig && Object.keys(timingConfig).length > 0;
+      console.log("[HeavyVideoUploader] Calling /start-processing for:", submissionId, timingConfig || {});
+      await axios.post(
+        `${API_BASE_URL}${startProcessingPath}`,
+        hasTimingPayload ? timingConfig : null,
+        {
+          params: { submission_id: submissionId },
+          headers: buildHeaders(),
+          timeout: 60000,
+        },
+      );
       console.log("[HeavyVideoUploader] /start-processing succeeded");
     },
     [buildHeaders, startProcessingPath],
@@ -391,6 +414,34 @@ export default function HeavyVideoUploader({
   const startUpload = useCallback(async () => {
     if (!file || isBusy) return;
 
+    let ocrTimingPayload:
+      | { start_time?: number; end_time?: number; padding_before?: number; padding_after?: number }
+      | undefined;
+
+    if (analysisType === "FULL_MATCH") {
+      const validated = validateOcrTimingOptions({
+        timelineStart,
+        timelineEnd,
+        paddingBefore,
+        paddingAfter,
+      });
+      if (validated.error) {
+        setState((prev) => ({
+          ...prev,
+          status: "error",
+          message: "Invalid trim or padding option.",
+          error: validated.error || "Please check your timeline/padding inputs.",
+        }));
+        return;
+      }
+      ocrTimingPayload = {
+        ...(validated.startTime !== undefined ? { start_time: validated.startTime } : {}),
+        ...(validated.endTime !== undefined ? { end_time: validated.endTime } : {}),
+        ...(validated.paddingBefore !== undefined ? { padding_before: validated.paddingBefore } : {}),
+        ...(validated.paddingAfter !== undefined ? { padding_after: validated.paddingAfter } : {}),
+      };
+    }
+
     setPaused(false);
     setState((prev) => ({
       ...prev,
@@ -476,7 +527,7 @@ export default function HeavyVideoUploader({
             message: "Upload complete. Starting backend processing...",
           }));
 
-          await triggerProcessing(submissionId);
+          await triggerProcessing(submissionId, ocrTimingPayload);
           await refreshQuota();
 
           setState((prev) => ({
@@ -545,7 +596,21 @@ export default function HeavyVideoUploader({
         error: msg,
       }));
     }
-  }, [file, isBusy, onUploadComplete, pollSubmissionForHighlight, refreshQuota, requestSessionUri, triggerProcessing]);
+  }, [
+    analysisType,
+    buildHeaders,
+    file,
+    isBusy,
+    onUploadComplete,
+    paddingAfter,
+    paddingBefore,
+    pollSubmissionForHighlight,
+    refreshQuota,
+    requestSessionUri,
+    timelineEnd,
+    timelineStart,
+    triggerProcessing,
+  ]);
 
   const pauseUpload = useCallback(() => {
     if (!uploadRef.current) return;
@@ -581,6 +646,20 @@ export default function HeavyVideoUploader({
           />
           {file ? <p className="text-sm text-slate-300">{file.name} ({formatFileSize(file.size)})</p> : null}
         </div>
+
+        {analysisType === "FULL_MATCH" ? (
+          <OcrTimingFields
+            timelineStart={timelineStart}
+            timelineEnd={timelineEnd}
+            paddingBefore={paddingBefore}
+            paddingAfter={paddingAfter}
+            onTimelineStartChange={setTimelineStart}
+            onTimelineEndChange={setTimelineEnd}
+            onPaddingBeforeChange={setPaddingBefore}
+            onPaddingAfterChange={setPaddingAfter}
+            disabled={isBusy}
+          />
+        ) : null}
 
         <div className="space-y-2">
           <Progress value={state.progress} />

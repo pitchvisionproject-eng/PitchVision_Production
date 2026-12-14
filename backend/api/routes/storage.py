@@ -27,14 +27,14 @@ from pathlib import Path
 
 import google.auth
 import google.auth.transport.requests
-from fastapi import APIRouter, HTTPException, Depends, Query, Request, Response
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, HTTPException, Depends, Query, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from database.config import get_db
 from dependencies.quota_gate import increment_usage, increment_usage_atomic, quota_check
-from services.ocr_task import resolve_video_source, probe_video_duration_seconds
+from services.ocr_task import normalize_ocr_job_config, resolve_video_source, probe_video_duration_seconds
 from database.models.user import User
 from database.models.submission import VideoSubmission, SubmissionStatus
 from database.models.video import Video, HighlightJob, VideoVisibility, VideoStatus
@@ -313,7 +313,7 @@ def _process_submission_locally(submission_id: str) -> None:
         db.close()
 
 
-def _process_submission_ocr_fallback(submission_id: str) -> None:
+def _process_submission_ocr_fallback(submission_id: str, ocr_config: dict | None = None) -> None:
     """Fallback OCR processing path when Cloud Tasks enqueue is unavailable."""
     from database.config import get_background_db
     from services.ocr_task import run_ocr_processing
@@ -356,22 +356,29 @@ def _process_submission_ocr_fallback(submission_id: str) -> None:
             job = HighlightJob(video_id=video.id, status=VideoStatus.PENDING.value)
             db.add(job)
 
+        resolved_raw = ocr_config if ocr_config is not None else (job.config if isinstance(job.config, dict) else None)
+        effective_config = normalize_ocr_job_config(resolved_raw)
+        job.config = effective_config
+
         sub.status = SubmissionStatus.PROCESSING
         video.status = VideoStatus.PROCESSING.value
         job.status = VideoStatus.PROCESSING.value
         db.commit()
 
-        run_ocr_processing(video.id, config={"padding_before": 12, "padding_after": 10})
+        run_ocr_processing(video.id, config=effective_config)
 
         db.expire_all()
         sub = db.query(VideoSubmission).filter(VideoSubmission.id == submission_id).first()
         video = db.query(Video).filter(Video.id == video.id).first()
         job = db.query(HighlightJob).filter(HighlightJob.video_id == video.id).first()
 
-        if sub and video and video.status == VideoStatus.COMPLETED.value and job and job.supercut_path:
+        if sub and video and video.status == VideoStatus.COMPLETED.value:
             sub.status = SubmissionStatus.DRAFT_REVIEW
-            sub.annotated_video_url = job.supercut_path
-            sub.ai_draft_text = "OCR highlights generated successfully."
+            if job and job.supercut_path:
+                sub.annotated_video_url = job.supercut_path
+                sub.ai_draft_text = "OCR highlights generated successfully."
+            else:
+                sub.ai_draft_text = "OCR analysis completed with 0 highlights detected."
             db.commit()
             logger.info("OCR fallback completed — submission=%s video=%s", submission_id, video.id)
             return
@@ -734,11 +741,39 @@ def confirm_upload(
     )
 
 
-# Response schema for start-processing
+# Request / Response schemas for start-processing
+class StartProcessingRequest(BaseModel):
+    start_time: float | None = Field(default=None, ge=0)
+    end_time: float | None = Field(default=None, gt=0)
+    padding_before: float | None = Field(default=None, ge=0, le=120)
+    padding_after: float | None = Field(default=None, ge=0, le=120)
+
+
 class StartProcessingResponse(BaseModel):
     submission_id: str
     status: str
     task_name: str | None = None
+
+
+def _start_ocr_fallback_thread(sub: VideoSubmission, ocr_config: dict, db: Session) -> StartProcessingResponse:
+    """Persist submission/library processing state and start local OCR fallback thread."""
+    _, library_job = _ensure_library_video_entry(db, sub)
+    if library_job is not None:
+        library_job.config = ocr_config
+    sub.status = SubmissionStatus.PROCESSING
+    db.commit()
+
+    thread = threading.Thread(
+        target=_process_submission_ocr_fallback,
+        args=(sub.id, ocr_config),
+        daemon=True,
+    )
+    thread.start()
+    return StartProcessingResponse(
+        submission_id=sub.id,
+        status="PROCESSING",
+        task_name=None,
+    )
 
 
 # POST /start-processing  (triggers Cloud Tasks ML pipeline)
@@ -746,6 +781,11 @@ class StartProcessingResponse(BaseModel):
 def start_processing(
     request: Request,
     submission_id: str = Query(..., description="Submission ID to process"),
+    start_time: float | None = Query(default=None, ge=0),
+    end_time: float | None = Query(default=None, gt=0),
+    padding_before: float | None = Query(default=None, ge=0, le=120),
+    padding_after: float | None = Query(default=None, ge=0, le=120),
+    body: StartProcessingRequest | None = Body(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> StartProcessingResponse:
@@ -794,24 +834,47 @@ def start_processing(
     except HTTPException:
         local_video_exists = False
 
-    # OCR match-hours quota — metered by the video's actual length, not "1 upload = 1 unit". ADMIN is unlimited by design and skips this entirely. For COACH, the video's full duration must fit within their remaining monthly hours; a video that would exceed the remaining quota is rejected outright before any processing is dispatched, never partially run.
-    if (sub.analysis_type or "").upper() == "FULL_MATCH" and current_user.role != "ADMIN":
+    raw_ocr_config = {
+        "start_time": body.start_time if (body and body.start_time is not None) else start_time,
+        "end_time": body.end_time if (body and body.end_time is not None) else end_time,
+        "padding_before": body.padding_before if (body and body.padding_before is not None) else padding_before,
+        "padding_after": body.padding_after if (body and body.padding_after is not None) else padding_after,
+    }
+
+    analysis_mode = (sub.analysis_type or "").upper()
+    duration_seconds: int | None = None
+    if analysis_mode == "FULL_MATCH" and (
+        current_user.role != "ADMIN"
+        or raw_ocr_config["start_time"] is not None
+        or raw_ocr_config["end_time"] is not None
+    ):
         probe_source = str(_resolve_local_upload_path(sub.video_url)) if local_video_exists else sub.video_url
         resolved_source, _ = resolve_video_source(probe_source)
         duration_seconds = probe_video_duration_seconds(resolved_source)
-        if duration_seconds is None:
+        if duration_seconds is None and current_user.role != "ADMIN":
             raise HTTPException(
                 status_code=422,
                 detail="Could not determine video duration — file may be corrupt or unreadable.",
             )
 
-        # Persist the source duration on the library Video row now, while it's known, so the existing OCR-hours refund path (worker.py) can reverse this exact reservation if processing later fails.
-        library_video, _ = _ensure_library_video_entry(db, sub)
+    try:
+        ocr_config = normalize_ocr_job_config(raw_ocr_config, duration_seconds=duration_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # OCR match-hours quota — metered by the scanned duration (trimmed window if set). ADMIN is unlimited.
+    if analysis_mode == "FULL_MATCH" and current_user.role != "ADMIN":
+        assert duration_seconds is not None
+        library_video, library_job = _ensure_library_video_entry(db, sub)
         if not library_video.duration_seconds:
             library_video.duration_seconds = duration_seconds
-            db.commit()
+        if library_job is not None:
+            library_job.config = ocr_config
+        db.commit()
 
-        estimated_hours = duration_seconds / 3600.0
+        win_start = float(ocr_config.get("start_time") or 0.0)
+        win_end = min(float(duration_seconds), float(ocr_config["end_time"])) if ocr_config.get("end_time") is not None else float(duration_seconds)
+        estimated_hours = max(0.0, win_end - win_start) / 3600.0
         charged = increment_usage_atomic(
             current_user.id, "ocr_hours_used", "max_ocr_hours_per_month", estimated_hours, db
         )
@@ -824,90 +887,67 @@ def start_processing(
                 },
             )
         logger.info(
-            "Reserved %.4f OCR hours for user=%s submission=%s (duration=%ss)",
-            estimated_hours, current_user.id, sub.id, duration_seconds,
+            "Reserved %.4f OCR hours for user=%s submission=%s (duration=%ss, window=%.1f..%.1f)",
+            estimated_hours, current_user.id, sub.id, duration_seconds, win_start, win_end,
         )
 
     if local_video_exists:
-        sub.status = SubmissionStatus.PROCESSING
-        db.commit()
-
-        processor = _process_submission_ocr_fallback if (sub.analysis_type or "").upper() == "FULL_MATCH" else _process_submission_locally
-        thread = threading.Thread(
-            target=processor,
-            args=(sub.id,),
-            daemon=True,
-        )
-        thread.start()
+        if analysis_mode == "FULL_MATCH":
+            resp = _start_ocr_fallback_thread(sub, ocr_config, db)
+        else:
+            sub.status = SubmissionStatus.PROCESSING
+            db.commit()
+            thread = threading.Thread(
+                target=_process_submission_locally,
+                args=(sub.id,),
+                daemon=True,
+            )
+            thread.start()
+            resp = StartProcessingResponse(
+                submission_id=sub.id,
+                status="PROCESSING",
+                task_name=None,
+            )
 
         logger.info(
             "Local processing started in background thread — submission=%s",
             sub.id,
         )
-        return StartProcessingResponse(
-            submission_id=sub.id,
-            status="PROCESSING",
-            task_name=None,
-        )
+        return resp
 
     # Import Cloud Tasks utility
     from utils.cloud_tasks import queue_processing_task, CLOUD_TASKS_AVAILABLE
 
-    analysis_mode = (sub.analysis_type or "").upper()
     pipeline = "ocr_highlights" if analysis_mode == "FULL_MATCH" else "submission_analysis"
 
     # Local development path: process OCR highlights in-process so local DB/UI update correctly. In local runs, Cloud Tasks often targets remote worker/deployment, which leaves local library rows stuck in PROCESSING.
     is_cloud_run = bool(os.getenv("K_SERVICE"))
     if pipeline == "ocr_highlights" and not is_cloud_run:
-        _ensure_library_video_entry(db, sub)
-        sub.status = SubmissionStatus.PROCESSING
-        db.commit()
-
-        thread = threading.Thread(
-            target=_process_submission_ocr_fallback,
-            args=(sub.id,),
-            daemon=True,
-        )
-        thread.start()
-
+        resp = _start_ocr_fallback_thread(sub, ocr_config, db)
         logger.info(
             "Local OCR processing started in fallback thread — submission=%s",
             sub.id,
         )
-        return StartProcessingResponse(
-            submission_id=sub.id,
-            status="PROCESSING",
-            task_name=None,
-        )
+        return resp
 
     if CLOUD_TASKS_AVAILABLE:
         library_video: Video | None = None
         library_job: HighlightJob | None = None
         if pipeline == "ocr_highlights":
             library_video, library_job = _ensure_library_video_entry(db, sub)
+            if library_job is not None:
+                library_job.config = ocr_config
+                db.commit()
 
         task_name = queue_processing_task(sub.id, sub.video_url, pipeline=pipeline)
         if not task_name:
             if pipeline == "ocr_highlights":
-                sub.status = SubmissionStatus.PROCESSING
-                db.commit()
-
-                thread = threading.Thread(
-                    target=_process_submission_ocr_fallback,
-                    args=(sub.id,),
-                    daemon=True,
-                )
-                thread.start()
-
+                resp = _start_ocr_fallback_thread(sub, ocr_config, db)
                 logger.warning(
                     "Cloud Tasks enqueue failed; started OCR fallback thread — submission=%s",
                     sub.id,
                 )
-                return StartProcessingResponse(
-                    submission_id=sub.id,
-                    status="PROCESSING",
-                    task_name=None,
-                )
+                return resp
 
             raise HTTPException(status_code=500, detail="Failed to enqueue processing task.")
 
