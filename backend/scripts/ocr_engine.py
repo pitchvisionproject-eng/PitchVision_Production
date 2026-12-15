@@ -3133,17 +3133,34 @@ def extract_clips(
 def create_supercut(
     clips: List[str],
     output_path: str,
-    transition_duration: float = 0.6,
+    transition_duration: float = 1.2,
 ) -> Optional[str]:
     """
     Assemble highlight clips into a smooth supercut using unhurried broadcast-style
-    dip-to-black video/audio crossfades (xfade + acrossfade), falling back to
-    faststream concat if a clip lacks audio or xfade fails.
+    dip-to-black video/audio crossfades (xfade + acrossfade), batching automatically
+    when >25 clips, and falling back to faststream concat if xfade fails.
     """
     if not clips:
         return None
 
-    if len(clips) >= 2 and len(clips) <= 25:
+    if len(clips) > 25:
+        chunk_size = 15
+        temp_chunks: List[str] = []
+        out_p = Path(output_path)
+        try:
+            for idx in range(0, len(clips), chunk_size):
+                batch = clips[idx:idx + chunk_size]
+                chunk_path = str(out_p.with_name(f"{out_p.stem}_chunk_{idx // chunk_size}.mp4"))
+                res = create_supercut(batch, chunk_path, transition_duration=transition_duration)
+                if not res:
+                    raise RuntimeError(f"Chunk {idx // chunk_size} failed")
+                temp_chunks.append(res)
+            return create_supercut(temp_chunks, output_path, transition_duration=transition_duration)
+        finally:
+            for tc in temp_chunks:
+                Path(tc).unlink(missing_ok=True)
+
+    if len(clips) >= 2:
         durations = [get_video_duration(c) for c in clips]
         if all(d != float('inf') and d >= 1.5 for d in durations):
             d = min(float(transition_duration), min(durations) * 0.35)
