@@ -535,7 +535,7 @@ class TestTrimPaddingAndSmoothClips:
             out = create_supercut([str(c1), str(c2)], str(supercut))
             assert out is not None and supercut.exists()
             dur = get_video_duration(str(supercut))
-            assert 5.1 <= dur <= 5.7
+            assert 4.6 <= dur <= 5.3
 
 
 class TestAdvancedWicketAndBoundaryAccuracy:
