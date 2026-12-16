@@ -3133,12 +3133,13 @@ def extract_clips(
 def create_supercut(
     clips: List[str],
     output_path: str,
-    transition_duration: float = 1.2,
+    transition_duration: float = 0.9,
 ) -> Optional[str]:
     """
-    Assemble highlight clips into a smooth supercut using unhurried broadcast-style
-    dip-to-black video/audio crossfades (xfade + acrossfade), batching automatically
-    when >25 clips, and falling back to faststream concat if xfade fails.
+    Assemble highlight clips into a smooth supercut using broadcast-style
+    direct cross-dissolve video/audio crossfades (xfade=fade + acrossfade,
+    no black screen between clips), batching automatically when >25 clips,
+    and falling back to faststream concat if xfade fails.
     """
     if not clips:
         return None
@@ -3179,7 +3180,7 @@ def create_supercut(
                 offset = max(0.0, cumulative - d)
                 next_v = f"vx{idx}"
                 filter_parts.append(
-                    f"[{cur_v}][v{idx}]xfade=transition=fadeblack:duration={d:.3f}:offset={offset:.3f}[{next_v}]"
+                    f"[{cur_v}][v{idx}]xfade=transition=fade:duration={d:.3f}:offset={offset:.3f}[{next_v}]"
                 )
                 cur_v = next_v
 
@@ -3219,7 +3220,7 @@ def create_supercut(
             xfade_res = subprocess.run(cmd, capture_output=True)
             if xfade_res.returncode == 0 and Path(output_path).exists():
                 size = Path(output_path).stat().st_size / (1024 * 1024)
-                logger.info(f"🎬 Supercut created with {d:.2f}s fadeblack xfade: {output_path} ({size:.1f} MB)")
+                logger.info(f"🎬 Supercut created with {d:.2f}s cross-dissolve xfade: {output_path} ({size:.1f} MB)")
                 return output_path
             logger.warning(
                 "xfade supercut failed (%s); falling back to concat",
