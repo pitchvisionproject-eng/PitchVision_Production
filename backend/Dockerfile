@@ -46,6 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libegl1 \
     libglx0 \
+    nodejs \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

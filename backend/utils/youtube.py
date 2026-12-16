@@ -8,6 +8,7 @@ import os
 import base64
 import binascii
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Dict, Optional
@@ -182,7 +183,11 @@ def download_youtube_video(
                 logger.warning("Failed to decode YOUTUBE_COOKIES_B64: %s", e)
                 cookie_file_path = None
 
-    cookie_opts = {'cookiefile': str(cookie_file_path)} if cookie_file_path else {}
+    cookie_opts: Dict = {'cookiefile': str(cookie_file_path)} if cookie_file_path else {}
+    cookies_from_browser = os.getenv('YOUTUBE_COOKIES_FROM_BROWSER', '').strip()
+    if not cookie_opts and cookies_from_browser:
+        cookie_opts = {'cookiesfrombrowser': (cookies_from_browser,)}
+        logger.info("Using YouTube cookies from browser: %s", cookies_from_browser)
 
     # Resolve optional PO token (Proof of Origin) for server-side bot bypass.
     # Generate via: https://github.com/iv-org/youtube-po-token-generator
@@ -211,6 +216,8 @@ def download_youtube_video(
 
         # Anti-bot / server-friendly settings
         'nocheckcertificate': True,
+        'remote_components': ['ejs:github'],
+        **({'js_runtimes': {'node': {}}} if shutil.which('node') else {}),
         'socket_timeout': 60,
         'ignoreerrors': False,
         'retries': 3,
@@ -301,7 +308,7 @@ def download_youtube_video(
 
         # If cookie bundle is stale/rotated, still try no-cookie public access paths.
         # This prevents one bad secret from failing every URL.
-        if cookie_file_path:
+        if cookie_file_path or cookies_from_browser:
             download_attempts.extend([
                 _merge_po_token({
                     **base_ydl_opts,
