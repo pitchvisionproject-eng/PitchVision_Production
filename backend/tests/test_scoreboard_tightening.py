@@ -18,6 +18,7 @@ from scripts.ocr_engine import (
     parse_score,
     reconcile_chunk_events,
     recover_cross_chunk_wickets,
+    remove_duplicate_events,
 )
 from services.ocr_task import normalize_ocr_job_config
 
@@ -691,3 +692,17 @@ class TestAdvancedWicketAndBoundaryAccuracy:
         ]
         no_dup = recover_cross_chunk_wickets(with_existing_wicket, chunk_stats)
         assert len([e for e in no_dup if e["type"] == "WICKET"]) == 1
+
+    def test_remove_duplicate_events_keeps_distinct_back_to_back_boundaries_and_dedups_overlap(self):
+        events = [
+            {"type": "FOUR", "timestamp": 100.0, "score_before": "51/1", "score_after": "55/1"},
+            {"type": "FOUR", "timestamp": 103.0, "score_before": "51/1", "score_after": "55/1"},  # chunk overlap dup
+            {"type": "FOUR", "timestamp": 120.0, "score_before": "55/1", "score_after": "59/1"},  # next ball 4!
+            {"type": "SIX", "timestamp": 145.0, "score_before": "59/1", "score_after": "65/1"},
+        ]
+        cleaned = remove_duplicate_events(events, time_window=25.0)
+        assert [(e["type"], e["score_after"]) for e in cleaned] == [
+            ("FOUR", "55/1"),
+            ("FOUR", "59/1"),
+            ("SIX", "65/1"),
+        ]

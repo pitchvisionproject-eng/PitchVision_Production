@@ -2396,10 +2396,21 @@ def remove_duplicate_events(events: List[Dict], time_window: float = 25.0) -> Li
         for prev_event in unique_events[-3:]:  # Check last 3 events only
             time_diff = abs(event['timestamp'] - prev_event['timestamp'])
             
-            if (time_diff < time_window and 
-                event['type'] == prev_event['type']):
-                is_duplicate = True
-                break
+            if time_diff < time_window and event['type'] == prev_event['type']:
+                ev_after = parse_score(str(event.get('score_after', '')))
+                prev_after = parse_score(str(prev_event.get('score_after', '')))
+                distinct_scores = (
+                    time_diff >= 10.0
+                    and ev_after is not None
+                    and prev_after is not None
+                    and (
+                        (event['type'] in ('FOUR', 'SIX') and ev_after.runs - prev_after.runs >= 4)
+                        or (event['type'] == 'WICKET' and prev_after.wickets >= 0 and ev_after.wickets == prev_after.wickets + 1)
+                    )
+                )
+                if not distinct_scores:
+                    is_duplicate = True
+                    break
         
         if not is_duplicate:
             unique_events.append(event)
