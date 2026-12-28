@@ -1329,6 +1329,7 @@ class EventDetector:
     """
 
     MAX_RUNS_PER_BALL = 8
+    MAX_WICKET_GAP_RUNS = 15
     RESET_PERSISTENCE_SECONDS = 60.0
 
     def __init__(self, cooldown_seconds: float = 10.0, history_size: int = 3):
@@ -1340,6 +1341,9 @@ class EventDetector:
         """Reset all state."""
         self.last_event_time = -999.0
         self.last_stable_score: Optional[ScoreState] = None
+        self.first_stable_score: Optional[ScoreState] = None
+        self.first_stable_time: Optional[float] = None
+        self.last_stable_time: Optional[float] = None
         self.max_wickets_seen: int = -1
         self.last_over: Optional[Tuple[int, int]] = None
         self.runs_history: deque = deque(maxlen=self.history_size)
@@ -1349,6 +1353,16 @@ class EventDetector:
         self.pending_change_time: Optional[float] = None
         self.flash_score: Optional[ScoreState] = None
         self.flash_time: Optional[float] = None
+
+    def _record_stable_score(self, score: ScoreState, timestamp: float) -> None:
+        """Update baseline stable score and chunk boundary telemetry."""
+        if self.first_stable_score is None:
+            self.first_stable_score = score
+            self.first_stable_time = timestamp
+        self.last_stable_score = score
+        self.last_stable_time = timestamp
+        if score.wickets >= 0:
+            self.max_wickets_seen = max(self.max_wickets_seen, score.wickets)
 
     def observe_candidate(self, score: ScoreState, timestamp: float) -> None:
         """Record first sighting time of an incoming candidate score across celebration gaps."""
@@ -1501,25 +1515,43 @@ class EventDetector:
         # First stable score
         if self.last_stable_score is None:
             logger.info(f"📍 Initial score: {stable}")
-            self.last_stable_score = stable
-            if stable.wickets >= 0:
-                self.max_wickets_seen = stable.wickets
+            self._record_stable_score(stable, timestamp)
             self.pending_change_time = None
             return None
 
         if stable == self.last_stable_score:
+            self.last_stable_time = timestamp
             return None
 
         event_timestamp = self.pending_change_time if self.pending_change_time is not None else timestamp
         runs_diff = stable.runs - self.last_stable_score.runs
+        is_plausible_next_wicket = (
+            self.last_stable_score.wickets >= 0
+            and stable.wickets == self.last_stable_score.wickets + 1
+            and stable.wickets > self.max_wickets_seen
+        )
 
-        # Handle score decrease (potential innings reset)
+        # Minor OCR run-digit wobble (e.g. 125/2 -> 124/3) must still detect a genuine +1 wicket
         if runs_diff < 0:
+            if is_plausible_next_wicket and runs_diff >= -4:
+                event = self._detect_wicket(self.last_stable_score, stable, event_timestamp)
+                if event:
+                    if overs:
+                        event['overs'] = f"{overs[0]}.{overs[1]}"
+                    logger.info(f"[{self._format_time(event_timestamp)}] W WICKET: {self.last_stable_score} → {stable}")
+                    self.last_event_time = timestamp
+                self._record_stable_score(stable, timestamp)
+                self.reset_candidate = None
+                self.pending_change_time = None
+                self.flash_score = None
+                self.flash_time = None
+                return event
+
             if self.reset_candidate == stable:
                 if timestamp - self.reset_candidate_time > self.RESET_PERSISTENCE_SECONDS:
                     logger.info(f"🔄 Score reset: {self.last_stable_score} → {stable}")
-                    self.last_stable_score = stable
-                    self.max_wickets_seen = stable.wickets if stable.wickets >= 0 else -1
+                    self.max_wickets_seen = -1
+                    self._record_stable_score(stable, timestamp)
                     self.reset_candidate = None
                     self.pending_change_time = None
             else:
@@ -1529,11 +1561,10 @@ class EventDetector:
 
         self.reset_candidate = None
 
-        # Reject implausible single-ball run jumps (for all events, including wickets)
-        if runs_diff > self.MAX_RUNS_PER_BALL:
-            self.last_stable_score = stable
-            if stable.wickets >= 0:
-                self.max_wickets_seen = max(self.max_wickets_seen, stable.wickets)
+        # Reject implausible run jumps (allow slightly wider run gap only for a verified +1 wicket across missed overs)
+        max_allowed_runs = self.MAX_WICKET_GAP_RUNS if is_plausible_next_wicket else self.MAX_RUNS_PER_BALL
+        if runs_diff > max_allowed_runs:
+            self._record_stable_score(stable, timestamp)
             self.pending_change_time = None
             self.flash_score = None
             self.flash_time = None
@@ -1546,7 +1577,7 @@ class EventDetector:
         event = self._detect_wicket(self.last_stable_score, stable, event_timestamp)
         
         # PRIORITY 2: Boundary detection (only if no wicket)
-        if not event:
+        if not event and runs_diff <= self.MAX_RUNS_PER_BALL:
             event = self._detect_boundary(self.last_stable_score, stable, event_timestamp)
 
         if event:
@@ -1558,9 +1589,7 @@ class EventDetector:
                        f"{self.last_stable_score} → {stable}{over_str}")
             self.last_event_time = timestamp
 
-        self.last_stable_score = stable
-        if stable.wickets >= 0:
-            self.max_wickets_seen = max(self.max_wickets_seen, stable.wickets)
+        self._record_stable_score(stable, timestamp)
         self.pending_change_time = None
         self.flash_score = None
         self.flash_time = None
@@ -2171,9 +2200,14 @@ def process_chunk_worker(chunk: Dict, config: ScoreboardConfig,
                f"{processed} frames | {stats['ocr_calls']} OCR | "
                f"{stats['skipped']} skipped | {len(events)} events")
     
+    stats['chunk_id'] = chunk_id
     stats['elapsed'] = elapsed
     stats['processed_frames'] = processed
-    
+    stats['first_stable_score'] = detector.first_stable_score
+    stats['first_stable_time'] = detector.first_stable_time
+    stats['last_stable_score'] = detector.last_stable_score
+    stats['last_stable_time'] = detector.last_stable_time
+
     return events, stats
 
 
@@ -2293,12 +2327,19 @@ def process_video_parallel(video_path: str, config: ScoreboardConfig,
     if timestamp_offset:
         for event in all_events:
             event['timestamp'] += timestamp_offset
+        for st in all_stats:
+            if st.get('first_stable_time') is not None:
+                st['first_stable_time'] += timestamp_offset
+            if st.get('last_stable_time') is not None:
+                st['last_stable_time'] += timestamp_offset
 
     # Step 4: Sort events by timestamp (chunks may complete out of order)
     all_events.sort(key=lambda e: e['timestamp'])
 
     # Remove duplicate events at chunk boundaries (30s overlap)
     all_events = remove_duplicate_events(all_events, time_window=25.0)
+    # Recover wickets that fell across chunk gaps while the scoreboard was hidden
+    all_events = recover_cross_chunk_wickets(all_events, all_stats)
     # Reconcile cross-chunk false resets and duplicate wickets
     all_events = reconcile_chunk_events(all_events)
     if trim_start > 0 or trim_end is not None:
@@ -2355,6 +2396,69 @@ def remove_duplicate_events(events: List[Dict], time_window: float = 25.0) -> Li
         logger.info(f"Removed {duplicates_removed} duplicate events at chunk boundaries")
     
     return unique_events
+
+
+def recover_cross_chunk_wickets(events: List[Dict], chunk_stats: List[Dict]) -> List[Dict]:
+    """
+    Recover genuine +1 wickets missed when the scoreboard was hidden across a chunk boundary
+    (previous chunk ended at N wickets and next chunk's first readable scoreboard is N+1 wickets).
+    """
+    valid_stats = sorted(
+        [
+            s for s in (chunk_stats or [])
+            if s.get('first_stable_score') is not None
+            and s.get('last_stable_score') is not None
+            and s.get('first_stable_time') is not None
+            and s.get('last_stable_time') is not None
+        ],
+        key=lambda s: s.get('chunk_id', 0),
+    )
+    if len(valid_stats) < 2:
+        return events
+
+    recovered = list(events)
+    for prev_s, curr_s in zip(valid_stats, valid_stats[1:]):
+        old: ScoreState = prev_s['last_stable_score']
+        new: ScoreState = curr_s['first_stable_score']
+        if old.wickets < 0 or new.wickets != old.wickets + 1:
+            continue
+        runs_diff = new.runs - old.runs
+        if runs_diff < -4 or runs_diff > EventDetector.MAX_WICKET_GAP_RUNS:
+            continue
+
+        prev_t = float(prev_s['last_stable_time'])
+        curr_t = float(curr_s['first_stable_time'])
+        lo_t, hi_t = min(prev_t, curr_t) - 30.0, max(prev_t, curr_t) + 30.0
+
+        already_detected = any(
+            ev.get('type') == 'WICKET'
+            and (
+                (lo_t <= float(ev.get('timestamp', -1.0)) <= hi_t)
+                or (
+                    (af := parse_score(str(ev.get('score_after', '')))) is not None
+                    and af.wickets == new.wickets
+                    and abs(af.runs - new.runs) <= 30
+                )
+            )
+            for ev in recovered
+        )
+        if already_detected:
+            continue
+
+        est_ts = max(min(prev_t, curr_t), curr_t - 5.0)
+        logger.info("Recovered cross-chunk WICKET (%s -> %s) at %.1fs", old, new, est_ts)
+        recovered.append({
+            'type': 'WICKET',
+            'timestamp': est_ts,
+            'score_before': str(old),
+            'score_after': str(new),
+            'description': f'Score: {old} → {new}',
+            'runs_scored': runs_diff,
+            'wickets_lost': 1,
+        })
+
+    recovered.sort(key=lambda e: e['timestamp'])
+    return recovered
 
 
 def reconcile_chunk_events(events: List[Dict]) -> List[Dict]:

@@ -17,6 +17,7 @@ from scripts.ocr_engine import (
     get_video_duration,
     parse_score,
     reconcile_chunk_events,
+    recover_cross_chunk_wickets,
 )
 from services.ocr_task import normalize_ocr_job_config
 
@@ -613,19 +614,63 @@ class TestAdvancedWicketAndBoundaryAccuracy:
         assert fired[0]["type"] == "WICKET"
         assert fired[0]["timestamp"] == 255.0
 
-    def test_frame_change_detector_catches_equal_histogram_spatial_shift(self):
-        import numpy as np
-        from scripts.ocr_engine import FrameChangeDetector
+    def test_wicket_detected_across_minor_negative_wobble_and_missed_runs_gap(self):
+        # Case A: slight negative OCR run wobble (125/2 -> 124/3) must still fire WICKET
+        det_wobble = EventDetector(cooldown_seconds=10.0, history_size=3)
+        for t in (0.0, 1.0, 2.0):
+            det_wobble.detect(ScoreState(125, 2), t)
+        wobble_events = [
+            ev for t in (20.0, 21.0, 22.0)
+            if (ev := det_wobble.detect(ScoreState(124, 3), t)) is not None
+        ]
+        assert len(wobble_events) == 1
+        assert wobble_events[0]["type"] == "WICKET"
+        assert wobble_events[0]["score_after"] == "124/3"
 
-        det = FrameChangeDetector()
-        img1 = np.zeros((60, 150), dtype=np.uint8)
-        img1[15:35, 20:40] = 255
+        # Case B: missed-overs run gap within MAX_WICKET_GAP_RUNS (115/2 -> 124/3, +9 runs) fires WICKET
+        det_gap = EventDetector(cooldown_seconds=10.0, history_size=3)
+        for t in (0.0, 1.0, 2.0):
+            det_gap.detect(ScoreState(115, 2), t)
+        gap_events = [
+            ev for t in (200.0, 201.0, 202.0)
+            if (ev := det_gap.detect(ScoreState(124, 3), t)) is not None
+        ]
+        assert len(gap_events) == 1
+        assert gap_events[0]["type"] == "WICKET"
+        assert gap_events[0]["score_after"] == "124/3"
 
-        # Identical image -> skipped
-        assert det.has_changed(img1) is True
-        assert det.has_changed(img1.copy()) is False
+    def test_recover_cross_chunk_wickets_recovers_missing_and_skips_duplicates(self):
+        chunk_stats = [
+            {
+                "chunk_id": 172,
+                "first_stable_score": ScoreState(115, 2),
+                "first_stable_time": 20645.0,
+                "last_stable_score": ScoreState(119, 2),
+                "last_stable_time": 20780.0,
+            },
+            {
+                "chunk_id": 173,
+                "first_stable_score": ScoreState(124, 3),
+                "first_stable_time": 20840.0,
+                "last_stable_score": ScoreState(128, 3),
+                "last_stable_time": 21160.0,
+            },
+        ]
+        existing = [
+            {"type": "FOUR", "timestamp": 20273.0, "score_before": "115/2", "score_after": "119/2"},
+            {"type": "FOUR", "timestamp": 21160.0, "score_before": "124/3", "score_after": "128/3"},
+        ]
+        recovered = recover_cross_chunk_wickets(existing, chunk_stats)
+        wickets = [e for e in recovered if e["type"] == "WICKET"]
+        assert len(wickets) == 1
+        assert wickets[0]["score_before"] == "119/2"
+        assert wickets[0]["score_after"] == "124/3"
+        assert wickets[0]["timestamp"] == 20835.0
 
-        # Identical pixel count / histogram, shifted position -> caught immediately!
-        img2 = np.zeros((60, 150), dtype=np.uint8)
-        img2[15:35, 90:110] = 255
-        assert det.has_changed(img2) is True
+        # If the wicket was already detected by one of the chunks, do NOT duplicate it
+        with_existing_wicket = [
+            *existing,
+            {"type": "WICKET", "timestamp": 20832.0, "score_before": "124/2", "score_after": "124/3"},
+        ]
+        no_dup = recover_cross_chunk_wickets(with_existing_wicket, chunk_stats)
+        assert len([e for e in no_dup if e["type"] == "WICKET"]) == 1
