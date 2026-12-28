@@ -1330,6 +1330,7 @@ class EventDetector:
 
     MAX_RUNS_PER_BALL = 8
     MAX_WICKET_GAP_RUNS = 15
+    CORRECTION_PERSISTENCE_SECONDS = 3.0
     RESET_PERSISTENCE_SECONDS = 60.0
 
     def __init__(self, cooldown_seconds: float = 10.0, history_size: int = 3):
@@ -1547,13 +1548,25 @@ class EventDetector:
                 self.flash_time = None
                 return event
 
+            persistence_window = (
+                self.CORRECTION_PERSISTENCE_SECONDS
+                if (
+                    runs_diff >= -4
+                    and self.last_stable_score.wickets >= 0
+                    and stable.wickets == self.last_stable_score.wickets
+                )
+                else self.RESET_PERSISTENCE_SECONDS
+            )
             if self.reset_candidate == stable:
-                if timestamp - self.reset_candidate_time > self.RESET_PERSISTENCE_SECONDS:
+                if (timestamp - self.reset_candidate_time) >= persistence_window:
                     logger.info(f"🔄 Score reset: {self.last_stable_score} → {stable}")
-                    self.max_wickets_seen = -1
+                    if stable.wickets < self.last_stable_score.wickets or runs_diff < -4:
+                        self.max_wickets_seen = -1
                     self._record_stable_score(stable, timestamp)
                     self.reset_candidate = None
                     self.pending_change_time = None
+                    self.flash_score = None
+                    self.flash_time = None
             else:
                 self.reset_candidate = stable
                 self.reset_candidate_time = timestamp

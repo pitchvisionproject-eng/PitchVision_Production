@@ -639,6 +639,23 @@ class TestAdvancedWicketAndBoundaryAccuracy:
         assert gap_events[0]["type"] == "WICKET"
         assert gap_events[0]["score_after"] == "124/3"
 
+        # Case C: brief 1-run scorer/OCR bump (123/2 -> 122/2) settles within 3s so the
+        # subsequent wicket (122/2 -> 122/3 at t=73) keeps exact timestamp and score_before
+        det_corr = EventDetector(cooldown_seconds=10.0, history_size=3)
+        for t in (38.0, 39.0, 40.0):
+            det_corr.detect(ScoreState(123, 2), t)
+        for t in range(42, 49):
+            assert det_corr.detect(ScoreState(122, 2), float(t)) is None
+        corr_wickets = [
+            ev for t in (73.0, 74.0, 75.0)
+            if (ev := det_corr.detect(ScoreState(122, 3), t)) is not None
+        ]
+        assert len(corr_wickets) == 1
+        assert corr_wickets[0]["type"] == "WICKET"
+        assert corr_wickets[0]["score_before"] == "122/2"
+        assert corr_wickets[0]["score_after"] == "122/3"
+        assert corr_wickets[0]["timestamp"] == 73.0
+
     def test_recover_cross_chunk_wickets_recovers_missing_and_skips_duplicates(self):
         chunk_stats = [
             {
