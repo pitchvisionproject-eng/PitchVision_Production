@@ -657,6 +657,23 @@ class TestAdvancedWicketAndBoundaryAccuracy:
         assert corr_wickets[0]["score_after"] == "122/3"
         assert corr_wickets[0]["timestamp"] == 73.0
 
+        # Case D: fast 2-second 10th wicket (138/9 -> 138/10) before scoreboard hides
+        det_10 = EventDetector(cooldown_seconds=10.0, history_size=3)
+        last_valid, cand, cnt = None, None, 0
+        for t in (0.0, 1.0, 2.0, 3.0):
+            _, last_valid, cand, cnt, _ = _step_score_confirmation(
+                det_10, ScoreState(138, 9), True, t, None, last_valid, cand, cnt
+            )
+        ev1, last_valid, cand, cnt, _ = _step_score_confirmation(
+            det_10, ScoreState(138, 10), True, 20.0, None, last_valid, cand, cnt
+        )
+        ev2, last_valid, cand, cnt, _ = _step_score_confirmation(
+            det_10, ScoreState(138, 10), True, 21.0, None, last_valid, cand, cnt
+        )
+        assert ev1 is None
+        assert ev2 is not None and ev2["type"] == "WICKET" and ev2["score_after"] == "138/10"
+        assert ev2["timestamp"] == 20.0
+
     def test_recover_cross_chunk_wickets_recovers_missing_and_skips_duplicates(self):
         chunk_stats = [
             {

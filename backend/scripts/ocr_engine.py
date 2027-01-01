@@ -1506,6 +1506,34 @@ class EventDetector:
             else:
                 self.pending_change_time = None
 
+        # Fast 10th-wicket (all-out) confirmation: scoreboards often switch to match summary after 2s
+        if (
+            self.last_stable_score is not None
+            and self.last_stable_score.wickets == 9
+            and score.wickets == 10
+            and 10 > self.max_wickets_seen
+            and (
+                (len(self.wickets_history) >= 1 and self.wickets_history[-1] == 10)
+                or self.flash_score == score
+            )
+            and -4 <= (score.runs - self.last_stable_score.runs) <= self.MAX_WICKET_GAP_RUNS
+        ):
+            self.runs_history.append(score.runs)
+            self.wickets_history.append(score.wickets)
+            event_timestamp = self.pending_change_time if self.pending_change_time is not None else timestamp
+            event = self._detect_wicket(self.last_stable_score, score, event_timestamp)
+            if event:
+                if overs:
+                    event['overs'] = f"{overs[0]}.{overs[1]}"
+                logger.info(f"[{self._format_time(event_timestamp)}] W WICKET: {self.last_stable_score} → {score}")
+                self.last_event_time = timestamp
+            self._record_stable_score(score, timestamp)
+            self.reset_candidate = None
+            self.pending_change_time = None
+            self.flash_score = None
+            self.flash_time = None
+            return event
+
         self.runs_history.append(score.runs)
         self.wickets_history.append(score.wickets)
         stable = self._get_median_score()
