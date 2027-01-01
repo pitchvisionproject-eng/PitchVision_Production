@@ -46,7 +46,7 @@ def _build_postgres_engines(url: str):
         url,
         poolclass=QueuePool,
         pool_pre_ping=True,  # Test connections before using
-        pool_recycle=300,  # Recycle connections every 5 minutes (was 30 min)
+        pool_recycle=180,  # Recycle connections before Supabase idle SSL timeout
         pool_size=5,
         max_overflow=10,
         pool_timeout=30,
@@ -115,7 +115,14 @@ def get_db():
     try:
         yield db
     finally:
-        db.close()
+        try:
+            db.close()
+        except Exception as close_err:
+            logger.debug("Session close after dropped connection: %s", close_err)
+            try:
+                db.invalidate()
+            except Exception:
+                pass
 
 def get_background_db():
     """Get a database session for background tasks (OCR processing)"""
