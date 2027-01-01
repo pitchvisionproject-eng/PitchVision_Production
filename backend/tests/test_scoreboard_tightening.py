@@ -674,6 +674,26 @@ class TestAdvancedWicketAndBoundaryAccuracy:
         assert ev2 is not None and ev2["type"] == "WICKET" and ev2["score_after"] == "138/10"
         assert ev2["timestamp"] == 20.0
 
+        # Case E: runs-only all-out readout (138/9 -> '138' without '/10', as on NVPlay)
+        det_allout = EventDetector(cooldown_seconds=10.0, history_size=3)
+        last_valid, cand, cnt = None, None, 0
+        for t in (0.0, 1.0, 2.0, 3.0):
+            _, last_valid, cand, cnt, _ = _step_score_confirmation(
+                det_allout, ScoreState(138, 9), True, t, None, last_valid, cand, cnt
+            )
+        ev_a1, last_valid, cand, cnt, _ = _step_score_confirmation(
+            det_allout, ScoreState(138, -1), True, 82.0, None, last_valid, cand, cnt
+        )
+        ev_a2, last_valid, cand, cnt, _ = _step_score_confirmation(
+            det_allout, ScoreState(138, -1), True, 82.4, None, last_valid, cand, cnt
+        )
+        assert ev_a1 is None
+        assert ev_a2 is not None and ev_a2["type"] == "WICKET" and ev_a2["score_after"] == "138/10"
+        assert ev_a2["timestamp"] == 82.0
+
+        # Stray single-digit '4' replay badge at 9 wickets must NOT promote to all-out
+        assert det_allout.coerce_all_out_score(ScoreState(4, -1)) == ScoreState(4, -1)
+
     def test_recover_cross_chunk_wickets_recovers_missing_and_skips_duplicates(self):
         chunk_stats = [
             {

@@ -1465,6 +1465,23 @@ class EventDetector:
         valid = [w for w in self.wickets_history if w >= 0]
         return valid[-1] if valid else None
 
+    def coerce_all_out_score(self, score: Optional[ScoreState]) -> Optional[ScoreState]:
+        """
+        Promote a runs-only all-out readout (e.g. '138/9' -> '138') to 10 wickets.
+        Broadcast overlays (NVPlay/FrogBox) routinely drop '/10' on all-out totals.
+        """
+        if (
+            score is not None
+            and score.wickets < 0
+            and self.last_stable_score is not None
+            and self.last_stable_score.wickets == 9
+            and self.max_wickets_seen == 9
+            and score.runs >= 10
+            and -2 <= (score.runs - self.last_stable_score.runs) <= 6
+        ):
+            return ScoreState(score.runs, 10)
+        return score
+
     def detect(self, score: ScoreState, timestamp: float, overs: Optional[Tuple[int, int]] = None) -> Optional[Dict]:
         """
         Process score reading and detect events.
@@ -1476,6 +1493,8 @@ class EventDetector:
         """
         if not score or not self._is_plausible(score):
             return None
+
+        score = self.coerce_all_out_score(score)
 
         # Ignore ambiguous runs-only noise (e.g. stray "4" replay graphics) once real slash scores are active
         if self.last_stable_score is not None and self.last_stable_score.wickets >= 0 and score.wickets < 0:
@@ -2084,6 +2103,7 @@ def _step_score_confirmation(
     - When OCR ran and failed (overlay hidden/garbled): resets candidate confirmation without fabricating hits.
     """
     if score is not None:
+        score = detector.coerce_all_out_score(score)
         last_valid_score = score
         effective_score = score
         ocr_ok = True
@@ -2228,6 +2248,36 @@ def process_chunk_worker(chunk: Dict, config: ScoreboardConfig,
                 )
                 if event:
                     events.append(event)
+                elif (
+                    candidate_count == 1
+                    and candidate_score is not None
+                    and candidate_score.wickets == 10
+                    and detector.last_stable_score is not None
+                    and detector.last_stable_score.wickets == 9
+                    and frame_skip > 1
+                ):
+                    peek_frames = max(1, min(frame_skip - 1, int(fps * 0.4)))
+                    for _ in range(peek_frames):
+                        if not video.grab():
+                            break
+                        frame_count += 1
+                    if frame_count < end_frame:
+                        p_ret, p_frame = video.retrieve()
+                        if p_ret:
+                            p_roi = reader.extract_score_roi(p_frame, None)
+                            if p_roi is not None:
+                                p_raw = reader.extract_raw_score_roi(p_frame)
+                                p_score, _, _ = reader.read_score(
+                                    p_roi, min_confidence, detector.get_last_wickets(), raw_roi=p_raw
+                                )
+                                p_msec = video.get(cv2.CAP_PROP_POS_MSEC)
+                                p_ts = (p_msec / 1000.0) if p_msec > 0 else (frame_count / fps)
+                                p_ev, last_valid_score, candidate_score, candidate_count, _ = _step_score_confirmation(
+                                    detector, p_score, True, p_ts, overs,
+                                    last_valid_score, candidate_score, candidate_count,
+                                )
+                                if p_ev:
+                                    events.append(p_ev)
             
             frame_count += 1
         
